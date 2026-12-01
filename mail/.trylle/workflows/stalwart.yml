@@ -1,0 +1,132 @@
+name: Stalwart production
+run-name: Stalwart ${{ inputs.operation }} from ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Check status or back up and update Stalwart
+        required: true
+        default: check
+        type: choice
+        options:
+          - check
+          - update
+      image:
+        description: Stalwart image for update (ignored by check)
+        required: true
+        default: stalwartlabs/stalwart:v0.16
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stalwart:
+    name: ${{ inputs.operation }} Stalwart production
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 60
+    concurrency:
+      group: stalwart-production
+      cancel-in-progress: false
+    env:
+      STALWART_HOST: 192.99.212.236
+      STALWART_USER: ubuntu
+      STALWART_OPERATION: ${{ inputs.operation }}
+      STALWART_IMAGE: ${{ inputs.image }}
+      SSH_KEY_B64: ${{ secrets.OVH_STALWART_SSH_KEY_B64 }}
+      SSH_KNOWN_HOSTS_B64: ${{ secrets.OVH_STALWART_KNOWN_HOSTS_B64 }}
+    steps:
+      - name: Validate request
+        run: |
+          set -euo pipefail
+
+          case "$STALWART_OPERATION" in
+            check)
+              ;;
+            update)
+              if ! [[ "$STALWART_IMAGE" =~ ^stalwartlabs/stalwart:v0\.16(\.[0-9]+)?(@sha256:[a-f0-9]{64})?$ ]]; then
+                echo "::error::Image must be a Stalwart v0.16 tag or pinned v0.16 digest"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported operation: $STALWART_OPERATION"
+              exit 1
+              ;;
+          esac
+
+      - name: Install SSH client
+        run: |
+          set -euo pipefail
+          if command -v ssh >/dev/null && command -v ssh-keygen >/dev/null; then
+            exit 0
+          fi
+
+          command -v apt-get >/dev/null || {
+            echo "::error::The runner has no SSH client or supported package manager"
+            exit 1
+          }
+
+          apt_prefix=()
+          if command -v sudo >/dev/null; then
+            apt_prefix=(sudo)
+          fi
+          "${apt_prefix[@]}" apt-get update
+          "${apt_prefix[@]}" apt-get install --yes --no-install-recommends openssh-client
+
+      - name: Configure restricted SSH identity
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "$SSH_KEY_B64" ] || [ -z "$SSH_KNOWN_HOSTS_B64" ]; then
+            echo "::error::The OVH Stalwart SSH secrets are not configured"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          printf '%s' "$SSH_KEY_B64" | base64 --decode >"$HOME/.ssh/id_ed25519"
+          printf '%s' "$SSH_KNOWN_HOSTS_B64" | base64 --decode >"$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+          ssh-keygen -y -f "$HOME/.ssh/id_ed25519" >/dev/null
+          ssh-keygen -F "$STALWART_HOST" -f "$HOME/.ssh/known_hosts" >/dev/null || {
+            echo "::error::known_hosts does not contain $STALWART_HOST"
+            exit 1
+          }
+
+      - name: Run Stalwart operation
+        run: |
+          set -euo pipefail
+          ssh_options=(
+            -i "$HOME/.ssh/id_ed25519"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+          )
+
+          if [ "$STALWART_OPERATION" = check ]; then
+            ssh "${ssh_options[@]}" "$STALWART_USER@$STALWART_HOST" stalwart-check
+          else
+            ssh "${ssh_options[@]}" "$STALWART_USER@$STALWART_HOST" \
+              "stalwart-update $STALWART_IMAGE"
+          fi
+
+      - name: Verify public mail endpoints
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            --retry 6 --retry-delay 5 --retry-all-errors \
+            --output /dev/null https://mail.redakt.app/.well-known/jmap
+          curl --fail --silent --show-error \
+            --retry 6 --retry-delay 5 --retry-all-errors \
+            --output /dev/null https://mail.redakt.app/admin
+
+          for port in 25 465 587 993; do
+            timeout 10 bash -c "</dev/tcp/$STALWART_HOST/$port" || {
+              echo "::error::mail.redakt.app:$port is not reachable"
+              exit 1
+            }
+          done

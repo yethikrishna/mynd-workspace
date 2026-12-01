@@ -1,0 +1,6 @@
+{
+  "*.{js,cjs,mjs,jsx,ts,mts,tsx}": ["eslint --fix"],
+  "*.{json,jsonc,css,scss,md,mdx}": [
+    "biome format --write --no-errors-on-unmatched"
+  ]
+}

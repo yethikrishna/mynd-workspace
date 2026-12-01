@@ -1,0 +1,1 @@
+ALTER TABLE "ai_settings" ADD COLUMN "focus_setup_reviewed_at" timestamp;

@@ -1,0 +1,12 @@
+packages:
+  - apps/*
+  - packages/*
+allowBuilds:
+  '@railway/cli': true
+  esbuild: true
+  sharp: false
+  unrs-resolver: false
+  workerd: true
+autoInstallPeers: false
+minimumReleaseAgeExclude:
+  - '@railway/cli@5.47.1'

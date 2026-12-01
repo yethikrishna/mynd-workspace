@@ -1,0 +1,36 @@
+{
+  "name": "@redakt/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./db": "./src/db/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test",
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push"
+  },
+  "dependencies": {
+    "ai": "^7.0.107",
+    "better-auth": "^1.7.2",
+    "drizzle-orm": "^0.45.2",
+    "isomorphic-dompurify": "^3.23.0",
+    "pg": "^8.23.0",
+    "postal-mime": "^3.0.0"
+  },
+  "peerDependencies": {
+    "react": "19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19",
+    "drizzle-kit": "^0.31.10",
+    "esbuild": "^0.28.2",
+    "react": "19.2.8",
+    "typescript": "^5"
+  }
+}

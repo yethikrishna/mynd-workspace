@@ -1,0 +1,15 @@
+From: Redakt <hello@redakt.dev>
+To: Ada Meridian <ada@redakt.local>
+Subject: Get early access to redakt
+Date: Mon, 31 Aug 2026 02:56:00 -0400
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html>
+  <body>
+    <p>You asked for a quieter mail client.</p>
+    <p>Redakt is a work inbox for people who host their own domain. Add MX, SPF, DKIM, and DMARC — then read in a shell that stays out of the way.</p>
+    <p>Open <a href="https://github.com">the repo</a> when you want to self-host.</p>
+    <p style="margin-top: 24px; color: #8A8A8A; font-size: 12px;">Sent from redakt</p>
+  </body>
+</html>

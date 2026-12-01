@@ -1,0 +1,1 @@
+ALTER TABLE "user_preferences" ADD COLUMN "last_mail_account_id" text;

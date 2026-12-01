@@ -1,0 +1,99 @@
+name: Redakt
+options:
+  bundleIdPrefix: app.redakt
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+  groupSortPosition: top
+
+packages:
+  RedaktKit:
+    path: Packages/RedaktKit
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+
+targets:
+  Redakt:
+    type: application
+    platform: iOS
+    sources:
+      - path: Redakt
+        excludes:
+          - "Info.plist"
+    dependencies:
+      - package: RedaktKit
+    info:
+      path: Redakt/Info.plist
+      properties:
+        CFBundleDisplayName: Redakt
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIAppFonts:
+          - Inter-Regular.ttf
+          - Inter-Medium.ttf
+          - Inter-SemiBold.ttf
+          - Inter-Bold.ttf
+          - Inter-Italic.ttf
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: Redakt connects to a Redakt server running on your Mac during development.
+        RedaktLANDemoURL: $(REDAKT_LAN_DEMO_URL)
+        ITSAppUsesNonExemptEncryption: false
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.redakt.ios
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+        ENABLE_PREVIEWS: YES
+        GENERATE_INFOPLIST_FILE: NO
+        # Set to http://<your-mac-ip>:3000 to reach `pnpm dev --host` from a phone.
+        REDAKT_LAN_DEMO_URL: ""
+
+  RedaktTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: RedaktTests
+    dependencies:
+      - target: Redakt
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.redakt.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  Redakt:
+    build:
+      targets:
+        Redakt: all
+        RedaktTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - RedaktTests
+    profile:
+      config: Release
+    archive:
+      config: Release

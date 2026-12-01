@@ -1,0 +1,34 @@
+{
+  "name": "@redakt/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.1"
+  },
+  "scripts": {
+    "dev": "node build.mjs && PORT=8081 node --enable-source-maps --env-file-if-exists=../../.env dist/index.mjs",
+    "build": "node build.mjs",
+    "start": "node --enable-source-maps dist/index.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.1",
+    "ai": "^7.0.107",
+    "better-auth": "^1.7.2",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.13.9",
+    "isomorphic-dompurify": "^3.23.0",
+    "pg": "^8.23.0",
+    "pg-boss": "^12.34.0",
+    "postal-mime": "^3.0.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@redakt/core": "workspace:*",
+    "@types/node": "^20",
+    "esbuild": "^0.28.2",
+    "typescript": "^5"
+  }
+}
