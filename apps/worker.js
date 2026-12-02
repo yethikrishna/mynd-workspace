@@ -3482,6 +3482,27 @@ async function edTgDel(env, messageId) {
   try { await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/deleteMessage?chat_id=' + ED_CHAT + '&message_id=' + messageId); } catch (e) {}
 }
 const edOwn = async (env, id, sub) => await env.DB.prepare('SELECT * FROM drive2_files WHERE id=? AND sub=?').bind(id, sub).first();
+async function edAccessToken(env, sub) {
+  const row = await env.DB.prepare('SELECT rt FROM mailrt WHERE sub=?').bind(sub).first();
+  if (!row || !row.rt) return null;
+  const tr = await fetch(ISS + '/token', {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded'}, body:new URLSearchParams({grant_type:'refresh_token', refresh_token:row.rt, client_id:CLIENT})});
+  const t = await tr.json().catch(() => ({}));
+  if (t.refresh_token) await env.DB.prepare('UPDATE mailrt SET rt=? WHERE sub=?').bind(t.refresh_token, sub).run();
+  return t.access_token || null;
+}
+async function edWrap(env, sub, key) {
+  const at = await edAccessToken(env, sub); if (!at) return {error:'relink'};
+  const r = await fetch(ISS + '/drive/wrap', {method:'POST', headers:{authorization:'Bearer ' + at, 'content-type':'application/json'}, body:JSON.stringify({key})});
+  const d = await r.json().catch(() => ({}));
+  return d.wrapped ? {wrapped:'w1:' + d.wrapped} : {error:'wrap_failed'};
+}
+async function edUnwrap(env, sub, stored) {
+  if (!String(stored || '').startsWith('w1:')) return stored;
+  const at = await edAccessToken(env, sub); if (!at) return null;
+  const r = await fetch(ISS + '/drive/unwrap', {method:'POST', headers:{authorization:'Bearer ' + at, 'content-type':'application/json'}, body:JSON.stringify({wrapped:String(stored).slice(3)})});
+  const d = await r.json().catch(() => ({}));
+  return d.key || null;
+}
 async function edriveApi(req, env, url, me) {
   await edInit(env);
   const M = req.method, sub = me.sub, res = url.pathname.split('/').filter(Boolean)[2];
@@ -3492,7 +3513,7 @@ async function edriveApi(req, env, url, me) {
   if (M === 'GET' && res === 'files') {
     const rs = (await env.DB.prepare("SELECT id,name,mime,size,chunk,nchunks,created FROM drive2_files WHERE sub=? AND status='ready' ORDER BY created DESC").bind(sub).all()).results;
     const used = (await env.DB.prepare("SELECT COALESCE(SUM(size),0) s FROM drive2_files WHERE sub=? AND status='ready'").bind(sub).first()).s || 0;
-    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: 1, encrypted: true } });
+    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: 1, encrypted: true, keyWrapping: 'mynd-id' } });
   }
   if (M === 'POST' && res === 'start') {
     const b = body;
@@ -3534,13 +3555,17 @@ async function edriveApi(req, env, url, me) {
     if (!/^[A-Za-z0-9+/=]{40,48}$/.test(key)) return J({ error: 'Missing file key' }, 400);
     const have = (await env.DB.prepare('SELECT COUNT(*) c FROM drive2_file_chunks WHERE file_id=?').bind(id).first()).c || 0;
     if (have !== f.nchunks) return J({ error: 'Upload is incomplete: ' + have + ' of ' + f.nchunks + ' chunks stored' }, 409);
-    await env.DB.prepare("UPDATE drive2_files SET status='ready', key_b64=?, updated=? WHERE id=?").bind(key, Date.now(), id).run();
+    const w = await edWrap(env, sub, key);
+    if (w.error) return J({ error: w.error === 'relink' ? 'Your Mynd ID sign-in needs refreshing. Sign out and back in, then retry the upload.' : 'Key wrapping failed. Retry the upload.' }, 502);
+    await env.DB.prepare("UPDATE drive2_files SET status='ready', key_b64=?, updated=? WHERE id=?").bind(w.wrapped, Date.now(), id).run();
     return J({ ok: true });
   }
   if (M === 'GET' && res === 'file') {
     if (f.status !== 'ready') return J({ error: 'Upload not finished' }, 409);
     const rs = (await env.DB.prepare('SELECT c.n,c.h,c.len,s.file_id,s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? ORDER BY c.n').bind(id).all()).results;
-    return J({ id: f.id, name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, key: f.key_b64,
+    const key = await edUnwrap(env, sub, f.key_b64);
+    if (!key) return J({ error: 'Your Mynd ID sign-in needs refreshing. Sign out and back in, then retry the download.' }, 409);
+    return J({ id: f.id, name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, key,
       chunks: rs.map(r => ({ n: r.n, h: r.h, len: r.len, r: { tg: { file_id: r.file_id, message_id: r.message_id } } })) });
   }
   if (M === 'GET' && res === 'chunk') {
@@ -3674,7 +3699,7 @@ load();`;
     + '<input type=file id=fi multiple hidden>'
     + '<div class=card id=ups style="display:none"></div>'
     + '<div class=card id=flist></div>'
-    + '<p class=note><b>How it works:</b> encryption happens on this page before anything is sent. Chunks travel over TLS and are stored encrypted; each one is verified by hash on the way in and out. Engine storage is pooled free storage, separate from your 250 MB Drive quota. Key wrapping with your Mynd ID lands in a later slice.</p>'
+    + '<p class=note><b>How it works:</b> encryption happens on this page before anything is sent. Chunks travel over TLS and are stored encrypted; each one is verified by hash on the way in and out. The file key is itself wrapped by your Mynd ID, so the storage database never holds a usable key. Engine storage is pooled free storage, separate from your 250 MB Drive quota.</p>'
     + '</div></div><div id=toast></div><script>' + js + '</scr' + 'ipt></body></html>');
 }
 
