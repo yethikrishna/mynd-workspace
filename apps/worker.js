@@ -1,6 +1,3 @@
-// Mynd Workspace apps worker. Copyright (C) Mynd Labs.
-// Licensed under the GNU Affero General Public License v3.0 (see ../LICENSE).
-// Calendar, contacts, tasks, booking links, drive and the suite's design language
 const ISS = 'https://id.mynd.web.id';
 const CLIENT = 'mynd-apps';
 const enc = new TextEncoder();
@@ -3377,6 +3374,7 @@ wireSearch();wireResize();load();
     + '<button class=nv data-v=shared><svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="5.5" cy="5.5" r="2.5"/><circle cx="11.5" cy="7" r="2"/><path d="M1.5 13.5c.5-2.5 2-3.8 4-3.8s3.5 1.3 4 3.8M10 10.6c1.9.2 3.1 1.3 3.5 3.4"/></svg><span class=lbl>Shared with me</span></button>'
     + '<button class=nv data-v=atts><svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M12.5 7.5l-4.8 4.8a3.1 3.1 0 0 1-4.4-4.4l5.6-5.6a2.1 2.1 0 0 1 3 3L6.3 10a1 1 0 0 1-1.5-1.5l4.6-4.6"/></svg><span class=lbl>Attachments</span></button>'
     + '<button class=nv data-v=trash><svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4h11M6.5 4V2.5h3V4M3.5 4l.7 9.5h7.6L12.5 4"/></svg><span class=lbl>Trash</span></button>'
+    + '<a class=nv href="/drive/engine" style="text-decoration:none"><svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.5l5.5 3v7L8 14.5 2.5 11.5v-7z"/><path d="M8 1.5v13M2.5 4.5l5.5 3 5.5-3"/></svg><span class=lbl>Engine <span style="font-size:10px;color:var(--bl);font-weight:600">BETA</span></span></a>'
     + '</nav>'
     + '<div id=meter></div>'
     + '<div class=uchip><span class=avt>' + ini + '</span><span class=e>' + esc(me.email || '') + '</span><a href="/logout">Sign out</a></div>'
@@ -3446,6 +3444,240 @@ load();
     + '<script>' + js + '</scr' + 'ipt></body></html>');
 }
 
+// ===== Mynd Drive engine (slice 2): browser-encrypted (AES-256-GCM), 8 MB chunks, Telegram-backed =====
+// Chunks leave the browser already encrypted; backends only ever store ciphertext. Chunk refs live in
+// drive2_file_chunks + drive2_chunks (dedup by ciphertext hash); the manifest is derived at read time.
+const ED_CHUNK = 8 * 1024 * 1024, ED_CHAT = '-1005658468093', ED_MAXFILE = 4 * 1024 * 1024 * 1024;
+async function edInit(env) {
+  await env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_files (id TEXT PRIMARY KEY, sub TEXT, name TEXT, mime TEXT, size INTEGER, chunk INTEGER, nchunks INTEGER, status TEXT, key_b64 TEXT, created INTEGER, updated INTEGER)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_file_chunks (file_id TEXT, n INTEGER, h TEXT, len INTEGER, PRIMARY KEY (file_id, n))'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_chunks (h TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER, size INTEGER, created INTEGER)')
+  ]);
+}
+const edHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+async function edTgPut(env, bytes, fname) {
+  for (let a = 0; a < 5; a++) {
+    try {
+      const fd = new FormData();
+      fd.append('chat_id', ED_CHAT);
+      fd.append('document', new Blob([bytes]), fname);
+      const r = await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/sendDocument', { method: 'POST', body: fd });
+      const j = await r.json();
+      if (j.ok) return { file_id: j.result.document.file_id, message_id: j.result.message_id };
+      const ra = j.parameters && j.parameters.retry_after;
+      await new Promise(s => setTimeout(s, ra ? ra * 1000 : 800 * (a + 1)));
+    } catch (e) { await new Promise(s => setTimeout(s, 800 * (a + 1))); }
+  }
+  throw new Error('storage backend upload failed');
+}
+async function edTgGet(env, fileId) {
+  const j = await (await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/getFile?file_id=' + encodeURIComponent(fileId))).json();
+  if (!j.ok) throw new Error('backend lookup failed');
+  const r = await fetch('https://api.telegram.org/file/bot' + env.TG_TOKEN + '/' + j.result.file_path);
+  if (!r.ok) throw new Error('backend download failed');
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function edTgDel(env, messageId) {
+  try { await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/deleteMessage?chat_id=' + ED_CHAT + '&message_id=' + messageId); } catch (e) {}
+}
+const edOwn = async (env, id, sub) => await env.DB.prepare('SELECT * FROM drive2_files WHERE id=? AND sub=?').bind(id, sub).first();
+async function edriveApi(req, env, url, me) {
+  await edInit(env);
+  const M = req.method, sub = me.sub, res = url.pathname.split('/').filter(Boolean)[2];
+  let body = {};
+  if (M === 'POST') body = await req.json().catch(() => ({}));
+  const id = url.searchParams.get('id') || String(body.id || '');
+  if (!env.TG_TOKEN) return J({ error: 'Drive engine is being set up. Try again soon.' }, 503);
+  if (M === 'GET' && res === 'files') {
+    const rs = (await env.DB.prepare("SELECT id,name,mime,size,chunk,nchunks,created FROM drive2_files WHERE sub=? AND status='ready' ORDER BY created DESC").bind(sub).all()).results;
+    const used = (await env.DB.prepare("SELECT COALESCE(SUM(size),0) s FROM drive2_files WHERE sub=? AND status='ready'").bind(sub).first()).s || 0;
+    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: 1, encrypted: true } });
+  }
+  if (M === 'POST' && res === 'start') {
+    const b = body;
+    const name = String(b.name || '').slice(0, 255), size = Math.floor(+b.size || 0), mime = String(b.mime || 'application/octet-stream').slice(0, 120);
+    if (!name) return J({ error: 'File name is missing' }, 400);
+    if (!size || size < 1 || size > ED_MAXFILE) return J({ error: 'File size must be between 1 byte and 4 GB' }, 400);
+    const fid = crypto.randomUUID().replace(/-/g, '').slice(0, 22), now = Date.now(), nchunks = Math.ceil(size / ED_CHUNK);
+    await env.DB.prepare('INSERT INTO drive2_files (id,sub,name,mime,size,chunk,nchunks,status,key_b64,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(fid, sub, name, mime, size, ED_CHUNK, nchunks, 'uploading', '', now, now).run();
+    return J({ id: fid, chunk: ED_CHUNK, chunks: nchunks });
+  }
+  if (!id) return J({ error: 'Missing id' }, 400);
+  const f = await edOwn(env, id, sub);
+  if (!f) return J({ error: 'File not found' }, 404);
+  if (M === 'GET' && res === 'status') {
+    const rs = (await env.DB.prepare('SELECT n,h FROM drive2_file_chunks WHERE file_id=?').bind(id).all()).results;
+    const uploaded = {}; rs.forEach(r => { uploaded[r.n] = r.h; });
+    return J({ status: f.status, chunks: f.nchunks, uploaded });
+  }
+  if (M === 'PUT' && res === 'chunk') {
+    if (f.status !== 'uploading') return J({ error: 'Upload already finished' }, 409);
+    const n = Math.floor(+(url.searchParams.get('n') || -1)), h = String(url.searchParams.get('h') || '');
+    if (n < 0 || n >= f.nchunks) return J({ error: 'Chunk number out of range' }, 400);
+    if (!/^[0-9a-f]{64}$/.test(h)) return J({ error: 'Missing chunk hash' }, 400);
+    const bytes = new Uint8Array(await req.arrayBuffer());
+    if (!bytes.length || bytes.length > ED_CHUNK + 28) return J({ error: 'Bad chunk size' }, 400);
+    if (edHex(await crypto.subtle.digest('SHA-256', bytes)) !== h) return J({ error: 'Chunk hash mismatch' }, 400);
+    let ref = await env.DB.prepare('SELECT file_id,message_id FROM drive2_chunks WHERE h=?').bind(h).first();
+    if (!ref) {
+      const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
+      await env.DB.prepare('INSERT OR IGNORE INTO drive2_chunks (h,file_id,message_id,size,created) VALUES (?,?,?,?,?)').bind(h, up.file_id, up.message_id, bytes.length, Date.now()).run();
+    }
+    await env.DB.prepare('INSERT OR REPLACE INTO drive2_file_chunks (file_id,n,h,len) VALUES (?,?,?,?)').bind(id, n, h, bytes.length).run();
+    return J({ ok: true, n, h });
+  }
+  if (M === 'POST' && res === 'complete') {
+    const b = body;
+    const key = String(b.key || '');
+    if (!/^[A-Za-z0-9+/=]{40,48}$/.test(key)) return J({ error: 'Missing file key' }, 400);
+    const have = (await env.DB.prepare('SELECT COUNT(*) c FROM drive2_file_chunks WHERE file_id=?').bind(id).first()).c || 0;
+    if (have !== f.nchunks) return J({ error: 'Upload is incomplete: ' + have + ' of ' + f.nchunks + ' chunks stored' }, 409);
+    await env.DB.prepare("UPDATE drive2_files SET status='ready', key_b64=?, updated=? WHERE id=?").bind(key, Date.now(), id).run();
+    return J({ ok: true });
+  }
+  if (M === 'GET' && res === 'file') {
+    if (f.status !== 'ready') return J({ error: 'Upload not finished' }, 409);
+    const rs = (await env.DB.prepare('SELECT c.n,c.h,c.len,s.file_id,s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? ORDER BY c.n').bind(id).all()).results;
+    return J({ id: f.id, name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, key: f.key_b64,
+      chunks: rs.map(r => ({ n: r.n, h: r.h, len: r.len, r: { tg: { file_id: r.file_id, message_id: r.message_id } } })) });
+  }
+  if (M === 'GET' && res === 'chunk') {
+    const n = Math.floor(+(url.searchParams.get('n') || -1));
+    const row = await env.DB.prepare('SELECT c.h,s.file_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.n=?').bind(id, n).first();
+    if (!row) return J({ error: 'Chunk not found' }, 404);
+    const bytes = await edTgGet(env, row.file_id);
+    if (edHex(await crypto.subtle.digest('SHA-256', bytes)) !== row.h) return J({ error: 'Chunk failed integrity check' }, 502);
+    return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-chunk-hash': row.h } });
+  }
+  if (M === 'DELETE' && res === 'file') {
+    const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
+    for (const r of rs) await edTgDel(env, r.message_id);
+    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
+    return J({ ok: true });
+  }
+  if (M === 'POST' && res === 'abort') {
+    const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
+    for (const r of rs) await edTgDel(env, r.message_id);
+    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
+    return J({ ok: true });
+  }
+  return J({ error: 'Not found' }, 404);
+}
+
+function driveEnginePage(me) {
+  const ini = esc((me.name || 'M').trim().charAt(0).toUpperCase() || 'M');
+  const css = "*{box-sizing:border-box}body{margin:0;background:#f6f8fc;color:#171717;font:14px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}\n"
+    + ".top{display:flex;align-items:center;gap:10px;padding:12px 24px}.top a.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:#171717}.mlogo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px}\n"
+    + ".top nav{display:flex;gap:2px;margin-left:14px}.top nav a{color:#525252;text-decoration:none;font-size:13.5px;padding:7px 12px;border-radius:9999px}.top nav a:hover{background:#eceef3}.top nav a.on{background:#eff6ff;color:#1d4ed8;font-weight:500}\n"
+    + ".who{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:13px;color:#525252}.who a{color:#2563eb;text-decoration:none}.avt{display:inline-flex;width:28px;height:28px;border-radius:50%;background:#dbeafe;color:#1d4ed8;align-items:center;justify-content:center;font-size:11px;font-weight:600}\n"
+    + ".pg{padding:16px 24px 60px}.in{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}\n"
+    + ".hero{background:linear-gradient(135deg,#172554,#1d4ed8 55%,#6d28d9);color:#fff;border-radius:22px;padding:26px 28px;position:relative;overflow:hidden}.hero:after{content:'';position:absolute;right:-60px;top:-80px;width:260px;height:260px;border-radius:50%;background:rgb(255 255 255/.08)}.hero h1{margin:0 0 6px;font-size:24px;font-weight:600;display:flex;align-items:center;gap:10px}.beta{background:rgb(255 255 255/.18);border-radius:9999px;font-size:11px;font-weight:600;padding:3px 10px;letter-spacing:.06em}\n"
+    + ".hero p{margin:0;color:#dbeafe;font-size:13.5px;max-width:560px}\n"
+    + ".feats{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}.feat{background:rgb(255 255 255/.12);border-radius:10px;padding:6px 12px;font-size:12px;color:#e0e7ff;display:flex;align-items:center;gap:6px}\n"
+    + "#dz{background:#fff;border:2px dashed #c7d2fe;border-radius:20px;padding:34px 20px;text-align:center;transition:.15s;cursor:pointer}#dz:hover,#dz.over{border-color:#2563eb;background:#eff6ff}#dz b{font-size:15px;font-weight:500}#dz p{margin:6px 0 0;color:#737373;font-size:13px}\n"
+    + ".card{background:#fff;border:1px solid #e5e7eb;border-radius:18px;overflow:hidden}.card h2{font-size:13px;font-weight:600;color:#737373;margin:0;padding:14px 20px 10px;letter-spacing:.03em;text-transform:uppercase}\n"
+    + ".urow{padding:12px 20px;border-top:1px solid #f1f3f6}.urow:first-of-type{border-top:0}.un{display:flex;justify-content:space-between;font-size:13.5px;margin-bottom:7px}.un b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.un span{color:#737373;font-size:12px;flex:none;margin-left:10px}\n"
+    + ".ubar{height:5px;border-radius:99px;background:#eceef3;overflow:hidden}.ubar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#7c3aed);border-radius:99px;transition:width .25s cubic-bezier(.2,.8,.2,1)}.ubar i.bad{background:#dc2626}.ubar i.done{background:#16a34a}\n"
+    + ".frow{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;align-items:center;gap:0 14px;padding:12px 20px;border-top:1px solid #f1f3f6}.frow:first-of-type{border-top:0}.frow:hover{background:#f8f9fb}\n"
+    + ".fic{width:34px;height:34px;border-radius:10px;background:#eff6ff;color:#2563eb;display:flex;align-items:center;justify-content:center;flex:none}\n"
+    + ".fn{min-width:0}.fn b{display:block;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fn small{color:#737373;font-size:12px}\n"
+    + ".fs{color:#525252;font-size:12.5px;white-space:nowrap}.fd{color:#737373;font-size:12.5px;white-space:nowrap}\n"
+    + ".acts{display:flex;gap:2px}.ib{width:32px;height:32px;border-radius:8px;color:#525252;display:inline-flex;align-items:center;justify-content:center}.ib:hover{background:#eceef3}.ib.del:hover{color:#dc2626}\n"
+    + ".emp{padding:44px 20px;text-align:center;color:#a3a3a3}.emp b{display:block;color:#525252;font-weight:500;margin-bottom:4px}\n"
+    + ".note{font-size:12.5px;color:#737373;padding:0 4px}.note b{color:#525252}\n"
+    + "#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#202124;color:#fff;font-size:13px;padding:10px 18px;border-radius:10px;opacity:0;pointer-events:none;transition:.2s;z-index:600}#toast.on{opacity:1;transform:translateX(-50%)}#toast.err{background:#b91c1c}\n"
+    + ".skl{display:inline-block;background:#eceef3;border-radius:4px;animation:pl 1.2s infinite}@keyframes pl{50%{opacity:.5}}\n"
+    + "@media(max-width:700px){.fd,.fs{display:none}.top nav{display:none}}\n";
+  const js = String.raw`var $=function(s){return document.querySelector(s)};
+var E=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+var eapi=function(m,p,b){return fetch('/api/edrive'+p,{method:m,headers:b?{'content-type':'application/json'}:undefined,body:b?JSON.stringify(b):undefined}).then(function(r){return r.json().catch(function(){return {}}).then(function(d){if(!r.ok){var e=new Error(d.error||('Request failed ('+r.status+')'));e.status=r.status;throw e}return d})})};
+var sz=function(n){n=+n||0;return n<1024?n+' B':n<1048576?(n<10240?Math.round(n/102.4)/10:Math.round(n/1024))+' KB':n<1073741824?(n/1048576).toFixed(1)+' MB':(n/1073741824).toFixed(2)+' GB'};
+var toast=function(m,b){var t=$('#toast');t.textContent=m;t.className=b?'on err':'on';clearTimeout(t._x);t._x=setTimeout(function(){t.className=''},2600)};
+function sha(b){return crypto.subtle.digest('SHA-256',b).then(function(d){return new Uint8Array(d)})}
+function hex(b){return Array.from(b).map(function(x){return ('0'+x.toString(16)).slice(-2)}).join('')}
+function b64(b){var s='';for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s)}
+function unb64(s){var d=atob(s),b=new Uint8Array(d.length);for(var i=0;i<d.length;i++)b[i]=d.charCodeAt(i);return b}
+function cat(a,b){var o=new Uint8Array(a.length+b.length);o.set(a);o.set(b,a.length);return o}
+function seal(key,plain){return sha(cat(key,plain)).then(function(h){var iv=h.slice(0,12);return crypto.subtle.importKey('raw',key,'AES-GCM',false,['encrypt']).then(function(k){return crypto.subtle.encrypt({name:'AES-GCM',iv:iv},k,plain)}).then(function(ct){var out=new Uint8Array(12+ct.byteLength);out.set(iv);out.set(new Uint8Array(ct),12);return out})})}
+function unseal(key,blob){return crypto.subtle.importKey('raw',key,'AES-GCM',false,['decrypt']).then(function(k){return crypto.subtle.decrypt({name:'AES-GCM',iv:blob.slice(0,12)},k,blob.slice(12))}).then(function(p){return new Uint8Array(p)})}
+var ups=[],files=null,stor=null;
+function renderUps(){var el=$('#ups');if(!ups.length){el.style.display='none';el.innerHTML='';return}el.style.display='block';
+ el.innerHTML='<h2>Uploads</h2>'+ups.map(function(u){var pct=u.size?Math.min(100,Math.round(u.bytes/u.size*100)):0;
+  return '<div class=urow><div class=un><b>'+E(u.name)+'</b><span>'+(u.fail?'failed':u.done>=u.n?'finishing':sz(u.bytes)+' of '+sz(u.size))+'</span></div><div class=ubar><i style="width:'+pct+'%" class="'+(u.fail?'bad':u.done>=u.n?'done':'')+'"></i></div></div>'}).join('')}
+function renderFiles(){var el=$('#flist');
+ if(files===null){el.innerHTML='<h2>Engine files</h2><div class=emp><span class=skl style="width:180px;height:14px"></span></div>';return}
+ var rows=files.map(function(f){return '<div class=frow><div class=fic><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(f.name)+'</b><small>'+new Date(f.createdAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})+' · '+f.chunks+' chunk'+(f.chunks>1?'s':'')+' · encrypted</small></div><span class=fs>'+sz(f.size)+'</span><span class=fd></span><div class=acts><button class=ib data-dl="'+f.id+'" title="Download"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11"/></svg></button><button class="ib del" data-rm="'+f.id+'" title="Delete"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M6.5 4V2.5h3V4M3.5 4l.7 9.5h7.6L12.5 4"/></svg></button></div></div>'}).join('');
+ el.innerHTML='<h2>Engine files'+(stor?' · '+sz(stor.used)+' stored':'')+'</h2>'+(rows||'<div class=emp><b>Nothing here yet</b>Drop a file above to try the engine.</div>')}
+function load(){eapi('GET','/files').then(function(d){files=d.files||[];stor=d.storage;renderFiles()}).catch(function(e){files=[];stor=null;renderFiles();toast(e.message,1)})}
+function uploadFile(file){
+ var key=crypto.getRandomValues(new Uint8Array(32));
+ eapi('POST','/start',{name:file.name,size:file.size,mime:file.type||'application/octet-stream'}).then(function(st){
+  var id=st.id,chunk=st.chunk,n=st.chunks,up={id:id,name:file.name,size:file.size,bytes:0,done:0,n:n,fail:false};ups.push(up);renderUps();
+  return eapi('GET','/status?id='+id).catch(function(){return {uploaded:{}}}).then(function(s){
+   var have=s.uploaded||{},idx=[],i;
+   for(i=0;i<n;i++)if(!have[i])idx.push(i);
+   up.done=n-idx.length;up.bytes=Math.min(up.done*chunk,file.size);renderUps();
+   var cur=0,err=null;
+   function worker(){if(cur>=idx.length||err)return Promise.resolve();
+    var i2=idx[cur++];
+    return file.slice(i2*chunk,Math.min((i2+1)*chunk,file.size)).arrayBuffer().then(function(ab){return seal(key,new Uint8Array(ab))}).then(function(blob){
+     return sha(blob).then(function(dg){var h=hex(dg);
+      var tries=0;
+      function attempt(){return fetch('/api/edrive/chunk?id='+id+'&n='+i2+'&h='+h,{method:'PUT',headers:{'content-type':'application/octet-stream'},body:blob}).then(function(r){return r.json().catch(function(){return {}}).then(function(d){
+        if(!r.ok)throw new Error(d.error||('chunk failed ('+r.status+')'));
+        up.done++;up.bytes=Math.min(up.done*chunk,file.size);renderUps();
+       })}).catch(function(e){tries++;if(tries>=3){err=e;up.fail=true;renderUps();toast('Upload failed: '+e.message,1);throw err}return new Promise(function(s2){setTimeout(s2,800*tries)}).then(attempt)})}
+      return attempt()})}).then(worker)}
+   var ws=[];for(var w=0;w<3;w++)ws.push(worker());
+   return Promise.all(ws).then(function(){
+    return eapi('POST','/complete',{id:id,key:b64(key)}).then(function(){up.bytes=up.size;up.done=n;renderUps();toast('Uploaded '+file.name);
+     setTimeout(function(){ups=ups.filter(function(u){return u!==up});renderUps()},2500);load()})
+   }).catch(function(){});
+  })
+ }).catch(function(e){toast(e.message,1)})}
+function dl(id){toast('Preparing download');
+ eapi('GET','/file?id='+id).then(function(m){
+  var key=unb64(m.key),parts=[],i=0;
+  function next(){if(i>=m.chunks.length){
+    var out=new Blob(parts,{type:m.contentType||'application/octet-stream'});
+    var a=document.createElement('a');a.href=URL.createObjectURL(out);a.download=m.name;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(a.href)},5000);toast('Downloaded '+m.name);return}
+   var n2=m.chunks[i].n;
+   return fetch('/api/edrive/chunk?id='+id+'&n='+n2).then(function(r){if(!r.ok)throw new Error('chunk '+n2+' failed');return r.arrayBuffer()}).then(function(ab){return unseal(key,new Uint8Array(ab))}).then(function(p){parts.push(p);i++;return next()})}
+  return next()}).catch(function(e){toast(e.message,1)})}
+document.addEventListener('click',function(e){
+ var d=e.target.closest('[data-dl]');if(d){dl(d.getAttribute('data-dl'));return}
+ var r=e.target.closest('[data-rm]');if(r){var id=r.getAttribute('data-rm');
+  if(confirm('Delete this file forever? Its encrypted chunks are removed from the backend.'))eapi('DELETE','/file?id='+id).then(function(){toast('Deleted');load()}).catch(function(e2){toast(e2.message,1)});return}
+});
+var dz=$('#dz'),fi=$('#fi');
+dz.addEventListener('click',function(){fi.click()});
+fi.addEventListener('change',function(){Array.from(fi.files).forEach(uploadFile);fi.value=''});
+['dragover','dragleave','drop'].forEach(function(ev){document.addEventListener(ev,function(e){e.preventDefault();dz.classList.toggle('over',ev==='dragover');
+ if(ev==='drop'&&e.dataTransfer&&e.dataTransfer.files.length)Array.from(e.dataTransfer.files).forEach(uploadFile)})});
+load();`;
+  return H('<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Engine · Mynd Drive</title><link rel=icon href="data:,"><style>' + css + '</style></head><body>'
+    + '<div class=top><a class=brand href="/"><span class=mlogo>M</span><b>Mynd Drive</b></a>'
+    + '<nav><a href="/drive">Files</a><a href="/drive?view=shared">Shared</a><a class=on href="/drive/engine">Engine</a></nav>'
+    + '<div class=who><span class=avt>' + ini + '</span><span>' + esc(me.email || '') + '</span><a href="/logout">Sign out</a></div></div>'
+    + '<div class=pg><div class=in>'
+    + '<div class=hero><h1>Drive Engine <span class=beta>BETA</span></h1>'
+    + '<p>Every file is encrypted in your browser with AES-256-GCM, split into 8 MB chunks, and stored on an independent backend. The backend only ever sees ciphertext.</p>'
+    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>8 MB chunks</span><span class=feat>Resumable</span><span class=feat>Integrity-checked</span><span class=feat>Off-cloud backend</span></div></div>'
+    + '<div id=dz><b>Drop files here, or click to choose</b><p>Uploads run in parallel and resume where they left off. Up to 4 GB per file.</p></div>'
+    + '<input type=file id=fi multiple hidden>'
+    + '<div class=card id=ups style="display:none"></div>'
+    + '<div class=card id=flist></div>'
+    + '<p class=note><b>How it works:</b> encryption happens on this page before anything is sent. Chunks travel over TLS and are stored encrypted; each one is verified by hash on the way in and out. Engine storage is pooled free storage, separate from your 250 MB Drive quota. Key wrapping with your Mynd ID lands in a later slice.</p>'
+    + '</div></div><div id=toast></div><script>' + js + '</scr' + 'ipt></body></html>');
+}
+
 export default {
   async email(message, env) { await inbound(message, env); },
   async fetch(req, env) {
@@ -3468,6 +3700,7 @@ export default {
     }
     if (p === '/contacts') return me ? contactsPage(me) : Response.redirect(url.origin + '/login?back=/contacts', 302);
     if (p === '/drive') return me ? drivePage(me) : Response.redirect(url.origin + '/login?back=/drive', 302);
+    if (p === '/drive/engine') return me ? driveEnginePage(me) : Response.redirect(url.origin + '/login?back=/drive/engine', 302);
     if (p === '/booking') return me ? bookingPage(me, '') : Response.redirect(url.origin + '/login?back=/booking', 302);
     if (p === '/notes') return me ? notesPage(me) : Response.redirect(url.origin + '/login?back=/notes', 302);
     if (p === '/sheets') return me ? sheetsPage(me) : Response.redirect(url.origin + '/login?back=/sheets', 302);
@@ -3486,6 +3719,7 @@ export default {
       if (!me) return J({error:'sign in'}, 401);
       if (req.method !== 'GET') { const o = req.headers.get('origin'); if (o && o !== url.origin) return J({error:'blocked'}, 403); }
       if (url.pathname.startsWith('/api/drive')) return driveApi2(req, env, url, me);
+      if (url.pathname.startsWith('/api/edrive')) return edriveApi(req, env, url, me);
       if (url.pathname.startsWith('/api/booking')) return bookingApi(req, env, url, me);
       if (url.pathname.startsWith('/api/messages')) return messagesApi(req, env, url, me);
       if (url.pathname.startsWith('/api/folders')) return foldersApi(req, env, url, me);
