@@ -1,3 +1,6 @@
+// Mynd Workspace apps worker. Copyright (C) Mynd Labs.
+// Licensed under the GNU Affero General Public License v3.0 (see ../LICENSE).
+// Calendar, contacts, tasks, booking links, drive and the suite's design language
 const ISS = 'https://id.mynd.web.id';
 const CLIENT = 'mynd-apps';
 const enc = new TextEncoder();
