@@ -9,6 +9,64 @@ const J = (o, s = 200) => new Response(JSON.stringify(o), {status:s, headers:{'c
 const SEC = {'strict-transport-security':'max-age=31536000','x-content-type-options':'nosniff','referrer-policy':'same-origin','x-frame-options':'DENY','content-security-policy':"default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"};
 const H = (body, s = 200, extra) => new Response(body, {status:s, headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store', ...SEC, ...(extra || {})}});
 const CSPENG = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; child-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'";
+const ED_SW = String.raw`const FILES = new Map();
+self.addEventListener('install', function(e) { self.skipWaiting(); });
+self.addEventListener('activate', function(e) { e.waitUntil(clients.claim()); });
+function unb64(s) { const d = atob(s), b = new Uint8Array(d.length); for (let i = 0; i < d.length; i++) b[i] = d.charCodeAt(i); return b; }
+self.addEventListener('message', function(e) {
+  const d = e.data || {};
+  if (d.type === 'ed-key' && d.id && d.key) {
+    const lens = d.lens || [], offs = []; let o = 0;
+    for (const l of lens) { offs.push(o); o += l; }
+    FILES.set(d.id, { key: unb64(d.key), lens, offs, size: d.size || o, mime: d.mime || 'application/octet-stream', cache: new Map(), ck: null });
+  }
+});
+async function getChunk(id, n) {
+  const f = FILES.get(id); if (!f) throw new Error('stream closed');
+  if (f.cache.has(n)) return f.cache.get(n);
+  const pub = id.startsWith('s/');
+  const u = pub ? '/api/edrive/s/' + id.slice(2) + '/chunk?n=' + n : '/api/edrive/chunk?id=' + id + '&n=' + n;
+  const r = await fetch(u, { credentials: 'same-origin' });
+  if (!r.ok) throw new Error('chunk ' + n + ' failed (' + r.status + ')');
+  const ct = new Uint8Array(await r.arrayBuffer());
+  if (!f.ck) f.ck = await crypto.subtle.importKey('raw', f.key, 'AES-GCM', false, ['decrypt']);
+  const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: ct.slice(0, 12) }, f.ck, ct.slice(12)));
+  if (f.cache.size > 8) f.cache.clear();
+  f.cache.set(n, pt);
+  return pt;
+}
+self.addEventListener('fetch', function(e) {
+  const u = new URL(e.request.url);
+  if (!u.pathname.startsWith('/drive/engine/stream/')) return;
+  e.respondWith(serve(e.request, decodeURIComponent(u.pathname.slice('/drive/engine/stream/'.length))));
+});
+async function serve(req, id) {
+  const f = FILES.get(id);
+  if (!f) return new Response('This stream is not open on this device', { status: 404 });
+  const rh = req.headers.get('range');
+  let start = 0, end = f.size - 1, status = 200;
+  if (rh) {
+    const mm = /^bytes=(\d*)-(\d*)$/.exec(rh.trim());
+    if (mm && (mm[1] || mm[2])) {
+      if (mm[1] === '') { start = Math.max(0, f.size - parseInt(mm[2], 10)); }
+      else { start = parseInt(mm[1], 10); if (mm[2]) end = Math.min(end, parseInt(mm[2], 10)); }
+      if (start > end || start >= f.size) return new Response(null, { status: 416, headers: { 'content-range': 'bytes */' + f.size } });
+      status = 206;
+    }
+  }
+  let first = 0; while (first < f.lens.length - 1 && f.offs[first] + f.lens[first] <= start) first++;
+  let last = first; while (last < f.lens.length - 1 && f.offs[last] + f.lens[last] <= end) last++;
+  const total = end - start + 1, out = new Uint8Array(total);
+  let p = 0;
+  for (let n = first; n <= last; n++) {
+    const pt = await getChunk(id, n);
+    const a = Math.max(0, start - f.offs[n]), b = Math.min(pt.length, end + 1 - f.offs[n]);
+    out.set(pt.slice(a, b), p); p += b - a;
+  }
+  const h = { 'content-type': f.mime, 'accept-ranges': 'bytes', 'content-length': String(total), 'cache-control': 'no-store' };
+  if (status === 206) h['content-range'] = 'bytes ' + start + '-' + end + '/' + f.size;
+  return new Response(out, { status, headers: h });
+}`;
 const CSPCDN = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com; img-src 'self' data: https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://cdn.jsdelivr.net https://unpkg.com; connect-src 'self' https://cdn.jsdelivr.net https://unpkg.com; worker-src 'self' blob:; frame-ancestors 'none'";
 let ready = false;
 async function init(env) {
@@ -3734,6 +3792,7 @@ function pv(id){var f=null;for(var k=0;k<files.length;k++)if(files[k].id===id)f=
  var mt=String(f.contentType||'').toLowerCase();
  var kind=mt.indexOf('image/')===0?'img':mt.indexOf('video/')===0?'vid':mt.indexOf('audio/')===0?'aud':mt==='application/pdf'?'pdf':(mt.indexOf('text/')===0||mt==='application/json'||mt==='application/javascript'||mt==='application/xml'||mt==='')?'txt':'';
  if(!kind){toast('No preview for this file type - download instead',1);return}
+ if((kind==='vid'||kind==='aud')&&swOk&&navigator.serviceWorker.controller){pvStream(id,f,kind);return}
  if(kind==='txt'&&f.size>4194304){toast('Text preview is limited to 4 MB - download instead',1);return}
  if(kind!=='txt'&&f.size>100663296){toast('Preview is limited to 96 MB - download instead',1);return}
  $('#pvname').textContent=f.name;$('#pv').className='on';
@@ -3748,6 +3807,18 @@ function pv(id){var f=null;for(var k=0;k<files.length;k++)if(files[k].id===id)f=
   else if(kind==='pdf'){el=document.createElement('iframe');el.src=url}
   else{el=document.createElement('pre');c.appendChild(el);return blob.text().then(function(t){el.textContent=t})}
   c.appendChild(el)}).catch(function(e){c.innerHTML='';var d2=document.createElement('div');d2.className='msg err';d2.textContent=e.message;c.appendChild(d2)})}
+var swOk='serviceWorker' in navigator;
+if(swOk)navigator.serviceWorker.register('/drive/engine/sw.js',{scope:'/drive/engine/'}).catch(function(){});
+function pvStream(id,f,kind){
+ $('#pvname').textContent=f.name;$('#pv').className='on';
+ var c=$('#pv .cnt');c.innerHTML='<div class=msg>Starting encrypted stream&#x2026;</div>';
+ eapi('GET','/file?id='+id).then(function(m){
+  var lens=m.chunks.map(function(x){return x.len-28});
+  function go(){var w=navigator.serviceWorker.controller;if(!w)throw new Error('stream worker is not ready - close and reopen the preview');
+   w.postMessage({type:'ed-key',id:m.id,key:m.key,lens:lens,size:m.size,mime:m.contentType});
+   c.innerHTML='';var el=document.createElement(kind==='vid'?'video':'audio');el.src='/drive/engine/stream/'+m.id;el.controls=true;el.autoplay=true;c.appendChild(el)}
+  navigator.serviceWorker.ready.then(go).catch(function(e){c.innerHTML='';var d2=document.createElement('div');d2.className='msg err';d2.textContent=e.message;c.appendChild(d2)})
+ }).catch(function(e){c.innerHTML='';var d2=document.createElement('div');d2.className='msg err';d2.textContent=e.message;c.appendChild(d2)})}
 var shmId='';
 function sh(id){shmId=id;$('#shl').style.display='none';$('#shmeta').style.display='none';$('#shgo').style.display='';$('#shcancel').textContent='Cancel';$('#shm').classList.add('on')}
 $('#shcancel').onclick=function(){$('#shm').classList.remove('on')};
@@ -3785,7 +3856,7 @@ load();`;
     + '<div class=pg><div class=in>'
     + '<div class=hero><h1>Drive Engine <span class=beta>BETA</span></h1>'
     + '<p>Every file is encrypted in your browser with AES-256-GCM, split into 8 MB chunks, and stored on an independent backend. The backend only ever sees ciphertext.</p>'
-    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>8 MB chunks</span><span class=feat>Resumable</span><span class=feat>Integrity-checked</span><span class=feat>Off-cloud backend</span><span class=feat>In-page preview</span><span class=feat>Secure links</span></div></div>'
+    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>8 MB chunks</span><span class=feat>Resumable</span><span class=feat>Integrity-checked</span><span class=feat>Off-cloud backend</span><span class=feat>Streaming preview</span><span class=feat>Secure links</span></div></div>'
     + '<div id=dz><b>Drop files here, or click to choose</b><p>Uploads run in parallel and resume where they left off. Up to 4 GB per file.</p></div>'
     + '<input type=file id=fi multiple hidden>'
     + '<div class=card id=ups style="display:none"></div>'
@@ -3812,6 +3883,7 @@ function driveSharePage() {
     + ".btn{display:inline-block;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 20px;font-weight:600;font-size:14px;transition:background .15s}.btn:hover{background:#1d4ed8}\n"
     + ".ubar{height:6px;background:#eceef3;border-radius:9999px;overflow:hidden;margin-top:16px}.ubar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#7c3aed);transition:width .2s;border-radius:9999px}\n"
     + ".emp{color:#a3a3a3;text-align:center;padding:14px 0}.errx{color:#b91c1c;padding:8px 0;font-size:13.5px}.ok{color:#18794e;font-size:13px;margin:12px 0 0}\n"
+    + ".ply{display:block;margin:0 auto 16px;max-width:100%;max-height:52vh;border-radius:12px;background:#0b1020}audio.ply{width:100%;background:none}\n"
     + ".foot{text-align:center;color:#a3a3a3;font-size:12px;margin-top:22px}.foot a{color:#2563eb;text-decoration:none}\n";
   const js = String.raw`var $=function(s){return document.querySelector(s)};
 var E=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
@@ -3830,10 +3902,23 @@ else{
  fetch('/api/edrive/s/'+token).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||'This link is not available');return d})}).then(function(d){
   m=d;
   var meta=[];
-  if(d.expires){var left=d.expires-Date.now();if(left<86400000)meta.push('Expires in '+Math.max(1,Math.round(left/3600000))+' hours');else meta.push('Expires in '+Math.round(left/86400000)+' days')}
+  if(d.expires){var left=d.expires-Date.now();if(left<86400000){var hh=Math.max(1,Math.round(left/3600000));meta.push('Expires in '+hh+' hour'+(hh>1?'s':''))}else{var dd=Math.round(left/86400000);meta.push('Expires in '+dd+' day'+(dd>1?'s':''))}}
   if(d.maxDl)meta.push((d.maxDl-(d.dls||0))+' of '+d.maxDl+' downloads left');
   $('#st').innerHTML='<div class=fc><div class=fic><svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(d.name)+'</b><small>'+sz(d.size)+' · '+d.chunks.length+' chunk'+(d.chunks.length>1?'s':'')+' · end-to-end encrypted'+(meta.length?' · '+E(meta.join(' · ')):'')+'</small></div></div><button class=btn id=go>Decrypt and download</button><div class=ubar id=ub style="display:none"><i id=ubi></i></div>';
   $('#go').onclick=function(){start(keyb)};
+  var mt2=String(d.contentType||'').toLowerCase();
+  if((mt2.indexOf('video/')===0||mt2.indexOf('audio/')===0)&&'serviceWorker' in navigator){
+   navigator.serviceWorker.register('/drive/engine/sw.js',{scope:'/drive/engine/'}).then(function(){return navigator.serviceWorker.ready}).then(function(reg){
+    var started=false;
+    function startPly(w){if(!w||started)return;started=true;
+     var lens=d.chunks.map(function(x){return x.len-28});
+     w.postMessage({type:'ed-key',id:'s/'+token,key:keyb,lens:lens,size:d.size,mime:d.contentType});
+     var el=document.createElement(mt2.indexOf('video/')===0?'video':'audio');
+     el.className='ply';el.controls=true;el.src='/drive/engine/stream/s/'+token;
+     $('#st').insertBefore(el,$('#st').firstChild)}
+    startPly(navigator.serviceWorker.controller);
+    if(!started)navigator.serviceWorker.addEventListener('controllerchange',function(){startPly(navigator.serviceWorker.controller)});
+   }).catch(function(){})}
  }).catch(function(e){fail(e.message)});
 }
 function start(keyb){
@@ -3873,6 +3958,7 @@ export default {
     if (p.startsWith('/api/drive/public/')) return drivePublic2(req, env, url);
     if (p.startsWith('/d/') || p.startsWith('/api/d/')) { const dn = await drivePublicPage2(req, env, url); if (dn) return dn; const dr = await drivePublic(req, env, url); if (dr) return dr; }
     if (p.startsWith('/book/') || p.startsWith('/api/book/') || p.startsWith('/c/') || p.startsWith('/api/public/booking')) { const br = await bookingPublic(req, env, url); if (br) return br; }
+    if (p === '/drive/engine/sw.js') return new Response(ED_SW, { headers: { 'content-type': 'text/javascript;charset=utf-8', 'cache-control': 'no-store', 'service-worker-allowed': '/drive/engine/' } });
     if (url.pathname.startsWith('/api/edrive/s/')) return edriveSharePublic(req, env, url);
     if (p === '/drive/engine/s') return driveSharePage();
     let me = await session(req, env);
@@ -3884,7 +3970,8 @@ export default {
     }
     if (p === '/contacts') return me ? contactsPage(me) : Response.redirect(url.origin + '/login?back=/contacts', 302);
     if (p === '/drive') return me ? drivePage(me) : Response.redirect(url.origin + '/login?back=/drive', 302);
-    if (p === '/drive/engine') return me ? driveEnginePage(me) : Response.redirect(url.origin + '/login?back=/drive/engine', 302);
+    if (p === '/drive/engine') return Response.redirect(url.origin + '/drive/engine/', 301);
+    if (p === '/drive/engine/') return me ? driveEnginePage(me) : Response.redirect(url.origin + '/login?back=/drive/engine/', 302);
     if (p === '/booking') return me ? bookingPage(me, '') : Response.redirect(url.origin + '/login?back=/booking', 302);
     if (p === '/notes') return me ? notesPage(me) : Response.redirect(url.origin + '/login?back=/notes', 302);
     if (p === '/sheets') return me ? sheetsPage(me) : Response.redirect(url.origin + '/login?back=/sheets', 302);
