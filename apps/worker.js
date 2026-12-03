@@ -3456,6 +3456,7 @@ async function edInit(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_chunks (h TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER, size INTEGER, created INTEGER)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_shares (token TEXT PRIMARY KEY, file_id TEXT, sub TEXT, created INTEGER)')
   ]);
+  for (const q of ['ALTER TABLE drive2_shares ADD COLUMN expires INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN maxdl INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN dls INTEGER DEFAULT 0']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
 }
 const edHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
 async function edTgPut(env, bytes, fname) {
@@ -3600,8 +3601,11 @@ async function edriveApi(req, env, url, me) {
     if (f.status !== 'ready') return J({ error: 'Upload not finished' }, 409);
     await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
     const token = rnd(16);
-    await env.DB.prepare('INSERT INTO drive2_shares (token,file_id,sub,created) VALUES (?,?,?,?)').bind(token, id, sub, Date.now()).run();
-    return J({ token });
+    const expIn = Math.min(Math.max(+body.expiresIn || 0, 0), 7776000);
+    const expires = expIn > 0 ? Date.now() + expIn * 1000 : null;
+    const maxDl = Math.min(Math.max(Math.floor(+body.maxDl || 0), 0), 100000);
+    await env.DB.prepare('INSERT INTO drive2_shares (token,file_id,sub,created,expires,maxdl,dls) VALUES (?,?,?,?,?,?,0)').bind(token, id, sub, Date.now(), expires, maxDl || null).run();
+    return J({ token, expires, maxDl });
   }
   if (M === 'DELETE' && res === 'share') {
     const t = String(url.searchParams.get('token') || '');
@@ -3620,6 +3624,14 @@ async function edriveSharePublic(req, env, url) {
   if (!sh) return J({ error: 'This link was removed or never existed' }, 404);
   const f = await env.DB.prepare("SELECT * FROM drive2_files WHERE id=? AND status='ready'").bind(sh.file_id).first();
   if (!f) return J({ error: 'This file is no longer available' }, 410);
+  if (sh.expires && Date.now() > sh.expires) return J({ error: 'This link has expired' }, 410);
+  if (parts[4] === 'done') {
+    if (req.method !== 'POST') return J({ error: 'Not found' }, 404);
+    await env.DB.prepare('UPDATE drive2_shares SET dls=COALESCE(dls,0)+1 WHERE token=?').bind(token).run();
+    const cur = await env.DB.prepare('SELECT dls,maxdl FROM drive2_shares WHERE token=?').bind(token).first();
+    return J({ dls: (cur && cur.dls) || 0, maxDl: (cur && cur.maxdl) || 0 });
+  }
+  if (sh.maxdl && (sh.dls || 0) >= sh.maxdl) return J({ error: 'This link has reached its download limit' }, 410);
   if (parts[4] === 'chunk') {
     const n = Math.floor(+(url.searchParams.get('n') || -1));
     const row = await env.DB.prepare('SELECT c.h,s.file_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.n=?').bind(f.id, n).first();
@@ -3629,7 +3641,7 @@ async function edriveSharePublic(req, env, url) {
     return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, max-age=3600', 'x-chunk-hash': row.h } });
   }
   const rs = (await env.DB.prepare('SELECT n,h,len FROM drive2_file_chunks WHERE file_id=? ORDER BY n').bind(f.id).all()).results;
-  return J({ name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, chunks: rs });
+  return J({ name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, chunks: rs, expires: sh.expires || null, maxDl: sh.maxdl || 0, dls: sh.dls || 0 });
 }
 
 function driveEnginePage(me) {
@@ -3656,6 +3668,7 @@ function driveEnginePage(me) {
     + "#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#202124;color:#fff;font-size:13px;padding:10px 18px;border-radius:10px;opacity:0;pointer-events:none;transition:.2s;z-index:600}#toast.on{opacity:1;transform:translateX(-50%)}#toast.err{background:#b91c1c}\n"
     + "#pv{position:fixed;inset:0;background:rgba(10,10,14,.78);z-index:700;display:none;align-items:center;justify-content:center;padding:22px}#pv.on{display:flex}#pv .box{background:#fff;border-radius:16px;max-width:min(1080px,94vw);max-height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.45)}#pv .bar{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid #eee;font-weight:600;font-size:13.5px}#pv .bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pv .bar button{margin-left:auto;color:#737373;font-size:18px;line-height:1;padding:4px 8px}#pv .bar button:hover{color:#171717}#pv .cnt{overflow:auto;display:flex;align-items:center;justify-content:center;background:#f6f8fc;min-height:220px;min-width:min(680px,82vw)}#pv img,#pv video{max-width:100%;max-height:76vh;display:block}#pv iframe{width:min(960px,86vw);height:74vh;border:0;background:#fff}#pv pre{padding:20px;font:12.5px/1.6 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:74vh;max-width:min(960px,86vw);margin:0;align-self:flex-start}#pv audio{width:min(480px,80vw);padding:44px 24px}#pv .msg{padding:48px;color:#737373;font-size:13px}#pv .msg.err{color:#b91c1c}\n"
     + ".skl{display:inline-block;background:#eceef3;border-radius:4px;animation:pl 1.2s infinite}@keyframes pl{50%{opacity:.5}}\n"
+    + ".shm{position:fixed;inset:0;background:rgba(15,18,28,.45);z-index:650;display:none;align-items:center;justify-content:center;padding:22px}.shm.on{display:flex}.shb{background:#fff;border-radius:18px;width:min(440px,94vw);padding:22px;box-shadow:0 24px 64px rgba(0,0,0,.28)}.shb h3{margin:0 0 4px;font-size:16px;font-weight:600}.shb .sub2{color:#737373;font-size:12.5px;margin:0}.shb label{display:block;font-size:12px;font-weight:600;color:#525252;margin:12px 0 5px}.shb select{width:100%;padding:9px 10px;border:1px solid #d5dae3;border-radius:10px;font:inherit;background:#fff;color:#171717}.shb .row{display:flex;gap:10px;margin-top:18px}.shb .btn{flex:1;background:#2563eb;color:#fff;border-radius:10px;padding:10px;font-weight:600}.shb .btn:hover{background:#1d4ed8}.shb .gho{flex:1;border:1px solid #d5dae3;border-radius:10px;padding:10px;font-weight:500;color:#525252}.shb .gho:hover{background:#f3f4f6}.shl{margin-top:14px;background:#f6f8fc;border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;font-size:12.5px;word-break:break-all;color:#1d4ed8;display:none}.shb .meta{font-size:12px;color:#737373;margin-top:8px}\n"
     + "@media(max-width:700px){.fd,.fs{display:none}.top nav{display:none}}\n";
   const js = String.raw`var $=function(s){return document.querySelector(s)};
 var E=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
@@ -3735,12 +3748,20 @@ function pv(id){var f=null;for(var k=0;k<files.length;k++)if(files[k].id===id)f=
   else if(kind==='pdf'){el=document.createElement('iframe');el.src=url}
   else{el=document.createElement('pre');c.appendChild(el);return blob.text().then(function(t){el.textContent=t})}
   c.appendChild(el)}).catch(function(e){c.innerHTML='';var d2=document.createElement('div');d2.className='msg err';d2.textContent=e.message;c.appendChild(d2)})}
-function sh(id){toast('Creating secure link');
- eapi('GET','/file?id='+id).then(function(m){return eapi('POST','/share',{id:id}).then(function(r){
+var shmId='';
+function sh(id){shmId=id;$('#shl').style.display='none';$('#shmeta').style.display='none';$('#shgo').style.display='';$('#shcancel').textContent='Cancel';$('#shm').classList.add('on')}
+$('#shcancel').onclick=function(){$('#shm').classList.remove('on')};
+$('#shm').addEventListener('click',function(e){if(e.target&&e.target.id==='shm')$('#shm').classList.remove('on')});
+$('#shgo').onclick=function(){var b=$('#shgo');b.disabled=true;
+ eapi('GET','/file?id='+shmId).then(function(m){return eapi('POST','/share',{id:shmId,expiresIn:+$('#shexp').value,maxDl:+$('#shmax').value}).then(function(r){
   var link=location.origin+'/drive/engine/s#'+r.token+'.'+m.key;
-  function done(){toast('Secure link copied - the key is only in the link')}
-  if(navigator.clipboard&&navigator.clipboard.writeText)return navigator.clipboard.writeText(link).then(done,function(){prompt('Copy the secure link:',link);done()});
-  prompt('Copy the secure link:',link);done()})}).catch(function(e){toast(e.message,1)})}
+  var box=$('#shl');box.textContent=link;box.style.display='block';
+  var bits=[];if(r.expires)bits.push('Expires '+new Date(r.expires).toLocaleString());else bits.push('Never expires');
+  bits.push(r.maxDl?('Up to '+r.maxDl+' download'+(r.maxDl>1?'s':'')):'Unlimited downloads');
+  var mt=$('#shmeta');mt.textContent=bits.join(' · ');mt.style.display='block';
+  b.style.display='none';$('#shcancel').textContent='Done';
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(link).then(function(){toast('Secure link copied - the key is only in the link')},function(){});
+ })}).catch(function(e){toast(e.message,1)}).finally(function(){b.disabled=false})};
 document.addEventListener('keydown',function(e){if(e.key==='Escape')pvClose()});
 document.addEventListener('click',function(e){
  if(e.target&&e.target.id==='pv'){pvClose();return}
@@ -3770,7 +3791,12 @@ load();`;
     + '<div class=card id=ups style="display:none"></div>'
     + '<div class=card id=flist></div>'
     + '<p class=note><b>How it works:</b> encryption happens on this page before anything is sent. Chunks travel over TLS and are stored encrypted; each one is verified by hash on the way in and out. The file key is itself wrapped by your Mynd ID, so the storage database never holds a usable key. Engine storage is pooled free storage, separate from your 250 MB Drive quota.</p>'
-    + '</div></div><div id=pv><div class=box><div class=bar><span id=pvname></span><button data-pvx=1 title=Close aria-label=Close>&#x2715;</button></div><div class=cnt></div></div></div><div id=toast></div><script>' + js + '</scr' + 'ipt></body></html>', 200, {'content-security-policy': CSPENG});
+    + '</div></div><div class=shm id=shm><div class=shb><h3>Share a secure link</h3><p class=sub2>Anyone with the link can decrypt and download this file. The key is inside the link, after #.</p>'
+    + '<label for=shexp>Link expires</label><select id=shexp><option value="3600">In 1 hour</option><option value="86400">In 24 hours</option><option value="604800" selected>In 7 days</option><option value="2592000">In 30 days</option><option value="0">Never</option></select>'
+    + '<label for=shmax>Download limit</label><select id=shmax><option value="0" selected>Unlimited</option><option value="1">1 download</option><option value="5">5 downloads</option><option value="10">10 downloads</option><option value="25">25 downloads</option><option value="100">100 downloads</option></select>'
+    + '<div class=row><button class=gho id=shcancel>Cancel</button><button class=btn id=shgo>Create link</button></div>'
+    + '<div class=shl id=shl></div><div class=meta id=shmeta style="display:none"></div></div></div>'
+    + '<div id=pv><div class=box><div class=bar><span id=pvname></span><button data-pvx=1 title=Close aria-label=Close>&#x2715;</button></div><div class=cnt></div></div></div><div id=toast></div><script>' + js + '</scr' + 'ipt></body></html>', 200, {'content-security-policy': CSPENG});
 }
 
 function driveSharePage() {
@@ -3803,7 +3829,10 @@ else{
  var keyb=h.slice(dot+1);
  fetch('/api/edrive/s/'+token).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||'This link is not available');return d})}).then(function(d){
   m=d;
-  $('#st').innerHTML='<div class=fc><div class=fic><svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(d.name)+'</b><small>'+sz(d.size)+' · '+d.chunks.length+' chunk'+(d.chunks.length>1?'s':'')+' · end-to-end encrypted</small></div></div><button class=btn id=go>Decrypt and download</button><div class=ubar id=ub style="display:none"><i id=ubi></i></div>';
+  var meta=[];
+  if(d.expires){var left=d.expires-Date.now();if(left<86400000)meta.push('Expires in '+Math.max(1,Math.round(left/3600000))+' hours');else meta.push('Expires in '+Math.round(left/86400000)+' days')}
+  if(d.maxDl)meta.push((d.maxDl-(d.dls||0))+' of '+d.maxDl+' downloads left');
+  $('#st').innerHTML='<div class=fc><div class=fic><svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(d.name)+'</b><small>'+sz(d.size)+' · '+d.chunks.length+' chunk'+(d.chunks.length>1?'s':'')+' · end-to-end encrypted'+(meta.length?' · '+E(meta.join(' · ')):'')+'</small></div></div><button class=btn id=go>Decrypt and download</button><div class=ubar id=ub style="display:none"><i id=ubi></i></div>';
   $('#go').onclick=function(){start(keyb)};
  }).catch(function(e){fail(e.message)});
 }
@@ -3815,7 +3844,10 @@ function start(keyb){
    var out=new Blob(parts,{type:m.contentType||'application/octet-stream'});
    var a=document.createElement('a');a.href=URL.createObjectURL(out);a.download=m.name;document.body.appendChild(a);a.click();a.remove();
    setTimeout(function(){URL.revokeObjectURL(a.href)},5000);
-   $('#st').insertAdjacentHTML('beforeend','<p class=ok>Decrypted and saved. The key never left your browser.</p>');return}
+   fetch('/api/edrive/s/'+token+'/done',{method:'POST'}).then(function(r){return r.json().catch(function(){return{}})}).then(function(x){
+    var msg='Decrypted and saved. The key never left your browser.';
+    if(x&&x.maxDl&&x.dls>=x.maxDl)msg+=' That was the last download this link allows.';
+    $('#st').insertAdjacentHTML('beforeend','<p class=ok>'+E(msg)+'</p>')});return}
   var n2=m.chunks[i].n;
   fetch('/api/edrive/s/'+token+'/chunk?n='+n2).then(function(r){if(!r.ok)throw new Error('chunk '+n2+' failed');return r.arrayBuffer()}).then(function(ab){return unseal(key,new Uint8Array(ab))}).then(function(p){parts.push(p);i++;$('#ubi').style.width=Math.round(i/m.chunks.length*100)+'%';return next()}).catch(function(e){fail(e.message)})}
  next()}`;
