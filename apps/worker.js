@@ -3453,7 +3453,8 @@ async function edInit(env) {
   await env.DB.batch([
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_files (id TEXT PRIMARY KEY, sub TEXT, name TEXT, mime TEXT, size INTEGER, chunk INTEGER, nchunks INTEGER, status TEXT, key_b64 TEXT, created INTEGER, updated INTEGER)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_file_chunks (file_id TEXT, n INTEGER, h TEXT, len INTEGER, PRIMARY KEY (file_id, n))'),
-    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_chunks (h TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER, size INTEGER, created INTEGER)')
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_chunks (h TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER, size INTEGER, created INTEGER)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_shares (token TEXT PRIMARY KEY, file_id TEXT, sub TEXT, created INTEGER)')
   ]);
 }
 const edHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -3582,6 +3583,7 @@ async function edriveApi(req, env, url, me) {
     for (const r of rs) await edTgDel(env, r.message_id);
     await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
     return J({ ok: true });
   }
@@ -3590,10 +3592,44 @@ async function edriveApi(req, env, url, me) {
     for (const r of rs) await edTgDel(env, r.message_id);
     await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
+    await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
     return J({ ok: true });
   }
+  if (M === 'POST' && res === 'share') {
+    if (f.status !== 'ready') return J({ error: 'Upload not finished' }, 409);
+    await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
+    const token = rnd(16);
+    await env.DB.prepare('INSERT INTO drive2_shares (token,file_id,sub,created) VALUES (?,?,?,?)').bind(token, id, sub, Date.now()).run();
+    return J({ token });
+  }
+  if (M === 'DELETE' && res === 'share') {
+    const t = String(url.searchParams.get('token') || '');
+    await env.DB.prepare('DELETE FROM drive2_shares WHERE token=? AND sub=?').bind(t, sub).run();
+    return J({ ok: true });
+  }
   return J({ error: 'Not found' }, 404);
+}
+
+async function edriveSharePublic(req, env, url) {
+  await edInit(env);
+  const parts = url.pathname.split('/').filter(Boolean);
+  const token = parts[3] || '';
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(token)) return J({ error: 'Not found' }, 404);
+  const sh = await env.DB.prepare('SELECT * FROM drive2_shares WHERE token=?').bind(token).first();
+  if (!sh) return J({ error: 'This link was removed or never existed' }, 404);
+  const f = await env.DB.prepare("SELECT * FROM drive2_files WHERE id=? AND status='ready'").bind(sh.file_id).first();
+  if (!f) return J({ error: 'This file is no longer available' }, 410);
+  if (parts[4] === 'chunk') {
+    const n = Math.floor(+(url.searchParams.get('n') || -1));
+    const row = await env.DB.prepare('SELECT c.h,s.file_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.n=?').bind(f.id, n).first();
+    if (!row) return J({ error: 'Chunk not found' }, 404);
+    const bytes = await edTgGet(env, row.file_id);
+    if (edHex(await crypto.subtle.digest('SHA-256', bytes)) !== row.h) return J({ error: 'Chunk failed integrity check' }, 502);
+    return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, max-age=3600', 'x-chunk-hash': row.h } });
+  }
+  const rs = (await env.DB.prepare('SELECT n,h,len FROM drive2_file_chunks WHERE file_id=? ORDER BY n').bind(f.id).all()).results;
+  return J({ name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, chunks: rs });
 }
 
 function driveEnginePage(me) {
@@ -3639,7 +3675,7 @@ function renderUps(){var el=$('#ups');if(!ups.length){el.style.display='none';el
   return '<div class=urow><div class=un><b>'+E(u.name)+'</b><span>'+(u.fail?'failed':u.done>=u.n?'finishing':sz(u.bytes)+' of '+sz(u.size))+'</span></div><div class=ubar><i style="width:'+pct+'%" class="'+(u.fail?'bad':u.done>=u.n?'done':'')+'"></i></div></div>'}).join('')}
 function renderFiles(){var el=$('#flist');
  if(files===null){el.innerHTML='<h2>Engine files</h2><div class=emp><span class=skl style="width:180px;height:14px"></span></div>';return}
- var rows=files.map(function(f){return '<div class=frow><div class=fic><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(f.name)+'</b><small>'+new Date(f.createdAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})+' · '+f.chunks+' chunk'+(f.chunks>1?'s':'')+' · encrypted</small></div><span class=fs>'+sz(f.size)+'</span><span class=fd></span><div class=acts><button class=ib data-pv="'+f.id+'" title="Preview"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg></button><button class=ib data-dl="'+f.id+'" title="Download"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11"/></svg></button><button class="ib del" data-rm="'+f.id+'" title="Delete"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M6.5 4V2.5h3V4M3.5 4l.7 9.5h7.6L12.5 4"/></svg></button></div></div>'}).join('');
+ var rows=files.map(function(f){return '<div class=frow><div class=fic><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(f.name)+'</b><small>'+new Date(f.createdAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})+' · '+f.chunks+' chunk'+(f.chunks>1?'s':'')+' · encrypted</small></div><span class=fs>'+sz(f.size)+'</span><span class=fd></span><div class=acts><button class=ib data-sh="'+f.id+'" title="Copy secure link"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 9l2-2M5.5 7.5l-2 2a2.83 2.83 0 0 0 4 4l2-2M10.5 8.5l2-2a2.83 2.83 0 0 0-4-4l-2 2"/></svg></button><button class=ib data-pv="'+f.id+'" title="Preview"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg></button><button class=ib data-dl="'+f.id+'" title="Download"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11"/></svg></button><button class="ib del" data-rm="'+f.id+'" title="Delete"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M6.5 4V2.5h3V4M3.5 4l.7 9.5h7.6L12.5 4"/></svg></button></div></div>'}).join('');
  el.innerHTML='<h2>Engine files'+(stor?' · '+sz(stor.used)+' stored':'')+'</h2>'+(rows||'<div class=emp><b>Nothing here yet</b>Drop a file above to try the engine.</div>')}
 function load(){eapi('GET','/files').then(function(d){files=d.files||[];stor=d.storage;renderFiles()}).catch(function(e){files=[];stor=null;renderFiles();toast(e.message,1)})}
 function uploadFile(file){
@@ -3699,10 +3735,17 @@ function pv(id){var f=null;for(var k=0;k<files.length;k++)if(files[k].id===id)f=
   else if(kind==='pdf'){el=document.createElement('iframe');el.src=url}
   else{el=document.createElement('pre');c.appendChild(el);return blob.text().then(function(t){el.textContent=t})}
   c.appendChild(el)}).catch(function(e){c.innerHTML='';var d2=document.createElement('div');d2.className='msg err';d2.textContent=e.message;c.appendChild(d2)})}
+function sh(id){toast('Creating secure link');
+ eapi('GET','/file?id='+id).then(function(m){return eapi('POST','/share',{id:id}).then(function(r){
+  var link=location.origin+'/drive/engine/s#'+r.token+'.'+m.key;
+  function done(){toast('Secure link copied - the key is only in the link')}
+  if(navigator.clipboard&&navigator.clipboard.writeText)return navigator.clipboard.writeText(link).then(done,function(){prompt('Copy the secure link:',link);done()});
+  prompt('Copy the secure link:',link);done()})}).catch(function(e){toast(e.message,1)})}
 document.addEventListener('keydown',function(e){if(e.key==='Escape')pvClose()});
 document.addEventListener('click',function(e){
  if(e.target&&e.target.id==='pv'){pvClose();return}
  var cx=e.target.closest('[data-pvx]');if(cx){pvClose();return}
+ var g=e.target.closest('[data-sh]');if(g){sh(g.getAttribute('data-sh'));return}
  var v=e.target.closest('[data-pv]');if(v){pv(v.getAttribute('data-pv'));return}
  var d=e.target.closest('[data-dl]');if(d){dl(d.getAttribute('data-dl'));return}
  var r=e.target.closest('[data-rm]');if(r){var id=r.getAttribute('data-rm');
@@ -3721,13 +3764,63 @@ load();`;
     + '<div class=pg><div class=in>'
     + '<div class=hero><h1>Drive Engine <span class=beta>BETA</span></h1>'
     + '<p>Every file is encrypted in your browser with AES-256-GCM, split into 8 MB chunks, and stored on an independent backend. The backend only ever sees ciphertext.</p>'
-    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>8 MB chunks</span><span class=feat>Resumable</span><span class=feat>Integrity-checked</span><span class=feat>Off-cloud backend</span><span class=feat>In-page preview</span></div></div>'
+    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>8 MB chunks</span><span class=feat>Resumable</span><span class=feat>Integrity-checked</span><span class=feat>Off-cloud backend</span><span class=feat>In-page preview</span><span class=feat>Secure links</span></div></div>'
     + '<div id=dz><b>Drop files here, or click to choose</b><p>Uploads run in parallel and resume where they left off. Up to 4 GB per file.</p></div>'
     + '<input type=file id=fi multiple hidden>'
     + '<div class=card id=ups style="display:none"></div>'
     + '<div class=card id=flist></div>'
     + '<p class=note><b>How it works:</b> encryption happens on this page before anything is sent. Chunks travel over TLS and are stored encrypted; each one is verified by hash on the way in and out. The file key is itself wrapped by your Mynd ID, so the storage database never holds a usable key. Engine storage is pooled free storage, separate from your 250 MB Drive quota.</p>'
     + '</div></div><div id=pv><div class=box><div class=bar><span id=pvname></span><button data-pvx=1 title=Close aria-label=Close>&#x2715;</button></div><div class=cnt></div></div></div><div id=toast></div><script>' + js + '</scr' + 'ipt></body></html>', 200, {'content-security-policy': CSPENG});
+}
+
+function driveSharePage() {
+  const css = "*{box-sizing:border-box}body{margin:0;background:#f6f8fc;color:#171717;font:14px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}button{font:inherit;cursor:pointer}\n"
+    + ".top{display:flex;align-items:center;gap:10px;padding:12px 24px}.top a.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:#171717}.mlogo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px}\n"
+    + ".pg{display:flex;justify-content:center;padding:34px 20px}.in{width:min(680px,100%)}\n"
+    + ".hero{margin-bottom:18px}.hero h1{margin:0 0 6px;font-size:24px;font-weight:700}.hero p{margin:0;color:#525252;font-size:14px}\n"
+    + ".card{background:#fff;border:1px solid #e8eaf0;border-radius:16px;padding:22px;box-shadow:0 1px 3px rgba(23,23,23,.04)}\n"
+    + ".fc{display:flex;align-items:center;gap:12px;margin-bottom:16px}.fic{width:38px;height:38px;border-radius:10px;background:#eff6ff;color:#1d4ed8;display:flex;align-items:center;justify-content:center;flex:none}\n"
+    + ".fn b{display:block;font-size:15px;word-break:break-all}.fn small{color:#737373;font-size:12px}\n"
+    + ".btn{display:inline-block;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 20px;font-weight:600;font-size:14px}.btn:hover{background:#1d4ed8}\n"
+    + ".ubar{height:6px;background:#eceef3;border-radius:9999px;overflow:hidden;margin-top:16px}.ubar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#7c3aed);transition:width .2s;border-radius:9999px}\n"
+    + ".emp{color:#a3a3a3;text-align:center;padding:14px 0}.errx{color:#b91c1c;padding:8px 0;font-size:13.5px}.ok{color:#18794e;font-size:13px;margin:12px 0 0}\n";
+  const js = String.raw`var $=function(s){return document.querySelector(s)};
+var E=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+var sz=function(n){n=+n||0;return n<1024?n+' B':n<1048576?(n<10240?Math.round(n/102.4)/10:Math.round(n/1024))+' KB':n<1073741824?(n/1048576).toFixed(1)+' MB':(n/1073741824).toFixed(2)+' GB'};
+function sha(b){return crypto.subtle.digest('SHA-256',b).then(function(d){return new Uint8Array(d)})}
+function unb64(s){var d=atob(s),b=new Uint8Array(d.length);for(var i=0;i<d.length;i++)b[i]=d.charCodeAt(i);return b}
+function cat(a,b){var o=new Uint8Array(a.length+b.length);o.set(a);o.set(b,a.length);return o}
+function unseal(key,blob){return crypto.subtle.importKey('raw',key,'AES-GCM',false,['decrypt']).then(function(k){return crypto.subtle.decrypt({name:'AES-GCM',iv:blob.slice(0,12)},k,blob.slice(12))}).then(function(p){return new Uint8Array(p)})}
+var m=null,token='';
+function fail(t){$('#st').innerHTML='<div class=errx>'+E(t)+'</div>'}
+var h=location.hash.slice(1),dot=h.indexOf('.');
+if(dot<10){fail('This link is incomplete. Ask the sender for the full link, including the part after #.')}
+else{
+ token=h.slice(0,dot);
+ var keyb=h.slice(dot+1);
+ fetch('/api/edrive/s/'+token).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||'This link is not available');return d})}).then(function(d){
+  m=d;
+  $('#st').innerHTML='<div class=fc><div class=fic><svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(d.name)+'</b><small>'+sz(d.size)+' · '+d.chunks.length+' chunk'+(d.chunks.length>1?'s':'')+' · end-to-end encrypted</small></div></div><button class=btn id=go>Decrypt and download</button><div class=ubar id=ub style="display:none"><i id=ubi></i></div>';
+  $('#go').onclick=function(){start(keyb)};
+ }).catch(function(e){fail(e.message)});
+}
+function start(keyb){
+ var key;try{key=unb64(keyb)}catch(e){fail('The key in this link is damaged.');return}
+ $('#go').style.display='none';$('#ub').style.display='block';
+ var parts=[],i=0;
+ function next(){if(i>=m.chunks.length){
+   var out=new Blob(parts,{type:m.contentType||'application/octet-stream'});
+   var a=document.createElement('a');a.href=URL.createObjectURL(out);a.download=m.name;document.body.appendChild(a);a.click();a.remove();
+   setTimeout(function(){URL.revokeObjectURL(a.href)},5000);
+   $('#st').insertAdjacentHTML('beforeend','<p class=ok>Decrypted and saved. The key never left your browser.</p>');return}
+  var n2=m.chunks[i].n;
+  fetch('/api/edrive/s/'+token+'/chunk?n='+n2).then(function(r){if(!r.ok)throw new Error('chunk '+n2+' failed');return r.arrayBuffer()}).then(function(ab){return unseal(key,new Uint8Array(ab))}).then(function(p){parts.push(p);i++;$('#ubi').style.width=Math.round(i/m.chunks.length*100)+'%';return next()}).catch(function(e){fail(e.message)})}
+ next()}`;
+  return H('<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Secure file · Mynd Drive</title><link rel=icon href="data:,"><style>' + css + '</style></head><body>'
+    + '<div class=top><a class=brand href="/"><span class=mlogo>M</span><b>Mynd Drive</b></a></div>'
+    + '<div class=pg><div class=in><div class=hero><h1>Secure file</h1><p>This file was shared end-to-end encrypted. The key sits in the part of your link after #, which browsers never send to any server.</p></div>'
+    + '<div class=card id=st><div class=emp>Checking the link&#x2026;</div></div>'
+    + '</div></div><script>' + js + '</scr' + 'ipt></body></html>');
 }
 
 export default {
@@ -3743,6 +3836,8 @@ export default {
     if (p.startsWith('/api/drive/public/')) return drivePublic2(req, env, url);
     if (p.startsWith('/d/') || p.startsWith('/api/d/')) { const dn = await drivePublicPage2(req, env, url); if (dn) return dn; const dr = await drivePublic(req, env, url); if (dr) return dr; }
     if (p.startsWith('/book/') || p.startsWith('/api/book/') || p.startsWith('/c/') || p.startsWith('/api/public/booking')) { const br = await bookingPublic(req, env, url); if (br) return br; }
+    if (url.pathname.startsWith('/api/edrive/s/')) return edriveSharePublic(req, env, url);
+    if (p === '/drive/engine/s') return driveSharePage();
     let me = await session(req, env);
     if (!me && p === '/api/mail' && /^Bearer /i.test(req.headers.get('authorization') || '')) {
       try { const ur = await fetch(ISS + '/userinfo', {headers:{authorization:req.headers.get('authorization')}}); const u = ur.ok ? await ur.json() : null; if (u && u.sub) me = {sub:u.sub, email:u.email || '', name:u.name || u.email || ''}; } catch (e) {}
