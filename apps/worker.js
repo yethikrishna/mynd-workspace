@@ -3512,9 +3512,10 @@ async function edInit(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_files (id TEXT PRIMARY KEY, sub TEXT, name TEXT, mime TEXT, size INTEGER, chunk INTEGER, nchunks INTEGER, status TEXT, key_b64 TEXT, created INTEGER, updated INTEGER)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_file_chunks (file_id TEXT, n INTEGER, h TEXT, len INTEGER, PRIMARY KEY (file_id, n))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_chunks (h TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER, size INTEGER, created INTEGER)'),
-    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_shares (token TEXT PRIMARY KEY, file_id TEXT, sub TEXT, created INTEGER)')
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_shares (token TEXT PRIMARY KEY, file_id TEXT, sub TEXT, created INTEGER)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_health (id INTEGER PRIMARY KEY CHECK(id=1), checked INTEGER, ok INTEGER, detail TEXT)')
   ]);
-  for (const q of ['ALTER TABLE drive2_shares ADD COLUMN expires INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN maxdl INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN dls INTEGER DEFAULT 0']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
+  for (const q of ['ALTER TABLE drive2_shares ADD COLUMN expires INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN maxdl INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN dls INTEGER DEFAULT 0', 'ALTER TABLE drive2_chunks ADD COLUMN b2 TEXT']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
 }
 const edHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
 async function edTgPut(env, bytes, fname) {
@@ -3542,6 +3543,78 @@ async function edTgGet(env, fileId) {
 async function edTgDel(env, messageId) {
   try { await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/deleteMessage?chat_id=' + ED_CHAT + '&message_id=' + messageId); } catch (e) {}
 }
+
+// --- Second replica: Backblaze B2 (native b2 api, free 10 GB, private bucket) ---
+let edB2A = null;
+async function edB2Auth(env) {
+  if (edB2A && edB2A.at > Date.now() - 3500e3) return edB2A;
+  const r = await fetch('https://api.backblazeb2.com/b2api/v2/b2_authorize_account', { headers: { authorization: 'Basic ' + btoa(env.B2_KEY_ID + ':' + env.B2_APP_KEY) } });
+  const j = await r.json();
+  if (!j.apiUrl) throw new Error('replica auth failed');
+  edB2A = { at: Date.now(), api: j.apiUrl, token: j.authorizationToken, dl: j.downloadUrl };
+  return edB2A;
+}
+async function edB2Put(env, h, bytes) {
+  if (!env.B2_KEY_ID || !env.B2_APP_KEY || !env.B2_BUCKET) return false;
+  try {
+    const a = await edB2Auth(env);
+    const uj = await (await fetch(a.api + '/b2api/v2/b2_get_upload_url?bucketId=' + env.B2_BUCKET, { headers: { authorization: a.token } })).json();
+    if (!uj.uploadUrl) return false;
+    const sha1 = edHex(await crypto.subtle.digest('SHA-1', bytes));
+    const r = await fetch(uj.uploadUrl, { method: 'POST', headers: { authorization: uj.authorizationToken, 'X-Bz-File-Name': encodeURIComponent('c/' + h), 'X-Bz-Content-Sha1': sha1, 'Content-Type': 'application/octet-stream' }, body: bytes });
+    return r.ok;
+  } catch (e) { return false; }
+}
+async function edB2Get(env, h) {
+  const a = await edB2Auth(env);
+  const r = await fetch(a.dl + '/file/' + env.B2_BUCKET_NAME + '/c/' + h, { headers: { authorization: a.token } });
+  if (!r.ok) throw new Error('replica read failed');
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function edB2Del(env, h) {
+  if (!env.B2_KEY_ID) return;
+  try {
+    const a = await edB2Auth(env);
+    const lj = await (await fetch(a.api + '/b2api/v2/b2_list_file_versions', { method: 'POST', headers: { authorization: a.token }, body: JSON.stringify({ bucketId: env.B2_BUCKET, prefix: 'c/' + h, maxFileCount: 10 }) })).json();
+    for (const f of (lj.files || [])) await fetch(a.api + '/b2api/v2/b2_delete_file_version', { method: 'POST', headers: { authorization: a.token }, body: JSON.stringify({ fileName: f.fileName, fileId: f.fileId }) });
+  } catch (e) {}
+}
+async function edStoreGet(env, h, fileId) {
+  try { return await edTgGet(env, fileId); } catch (e) {}
+  if (env.B2_KEY_ID) {
+    const bytes = await edB2Get(env, h);
+    try {
+      const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
+      await env.DB.prepare('UPDATE drive2_chunks SET file_id=?,message_id=? WHERE h=?').bind(up.file_id, up.message_id, h).run();
+    } catch (e2) {}
+    return bytes;
+  }
+  throw new Error('storage backend unavailable');
+}
+
+// Backend health: fetch one stored chunk, verify its ciphertext hash, record the outcome.
+async function edHealthProbe(env) {
+  const chunk = await env.DB.prepare('SELECT h,file_id,size FROM drive2_chunks ORDER BY RANDOM() LIMIT 1').first();
+  let ok = 1, detail = 'no chunks stored yet';
+  if (chunk) {
+    try {
+      const bytes = await edStoreGet(env, chunk.h, chunk.file_id);
+      const hh = edHex(await crypto.subtle.digest('SHA-256', bytes));
+      ok = hh === chunk.h ? 1 : 0;
+      detail = ok ? 'chunk verified (' + bytes.length + ' B)' : 'hash mismatch on stored chunk';
+    } catch (e) { ok = 0; detail = 'read failed: ' + (e && e.message || 'unknown'); }
+  }
+  await env.DB.prepare('INSERT INTO drive2_health (id,checked,ok,detail) VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked,ok=excluded.ok,detail=excluded.detail').bind(Date.now(), ok, detail.slice(0, 200)).run();
+  return { ok, detail, checked: Date.now() };
+}
+async function edHealthSweep(env) {
+  try {
+    if (!env.TG_TOKEN) return;
+    const last = await env.DB.prepare('SELECT checked FROM drive2_health WHERE id=1').first();
+    if (last && Date.now() - last.checked < 6 * 3600e3) return;
+    await edHealthProbe(env);
+  } catch (e) {}
+}
 const edOwn = async (env, id, sub) => await env.DB.prepare('SELECT * FROM drive2_files WHERE id=? AND sub=?').bind(id, sub).first();
 async function edAccessToken(env, sub) {
   const row = await env.DB.prepare('SELECT rt FROM mailrt WHERE sub=?').bind(sub).first();
@@ -3564,17 +3637,23 @@ async function edUnwrap(env, sub, stored) {
   const d = await r.json().catch(() => ({}));
   return d.key || null;
 }
-async function edriveApi(req, env, url, me) {
+async function edriveApi(req, env, url, me, ctx) {
   await edInit(env);
   const M = req.method, sub = me.sub, res = url.pathname.split('/').filter(Boolean)[2];
   let body = {};
   if (M === 'POST') body = await req.json().catch(() => ({}));
   const id = url.searchParams.get('id') || String(body.id || '');
   if (!env.TG_TOKEN) return J({ error: 'Drive engine is being set up. Try again soon.' }, 503);
+  if (M === 'GET' && res === 'health') {
+    const force = url.searchParams.get('probe') === '1';
+    if (force) return J(await edHealthProbe(env));
+    const row = await env.DB.prepare('SELECT checked,ok,detail FROM drive2_health WHERE id=1').first();
+    return J(row ? { ok: row.ok, detail: row.detail, checked: row.checked } : { ok: -1, detail: 'not checked yet', checked: 0 });
+  }
   if (M === 'GET' && res === 'files') {
     const rs = (await env.DB.prepare("SELECT id,name,mime,size,chunk,nchunks,created FROM drive2_files WHERE sub=? AND status='ready' ORDER BY created DESC").bind(sub).all()).results;
     const used = (await env.DB.prepare("SELECT COALESCE(SUM(size),0) s FROM drive2_files WHERE sub=? AND status='ready'").bind(sub).first()).s || 0;
-    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: 1, encrypted: true, keyWrapping: 'mynd-id' } });
+    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: (env.B2_KEY_ID ? 2 : 1), encrypted: true, keyWrapping: 'mynd-id', health: (await env.DB.prepare('SELECT checked,ok FROM drive2_health WHERE id=1').first()) || null } });
   }
   if (M === 'POST' && res === 'start') {
     const b = body;
@@ -3606,6 +3685,7 @@ async function edriveApi(req, env, url, me) {
     if (!ref) {
       const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
       await env.DB.prepare('INSERT OR IGNORE INTO drive2_chunks (h,file_id,message_id,size,created) VALUES (?,?,?,?,?)').bind(h, up.file_id, up.message_id, bytes.length, Date.now()).run();
+      if (ctx && ctx.waitUntil) ctx.waitUntil(edB2Put(env, h, bytes).then(function (ok) { return ok ? env.DB.prepare("UPDATE drive2_chunks SET b2='y' WHERE h=?").bind(h).run() : null; }).catch(function () {}));
     }
     await env.DB.prepare('INSERT OR REPLACE INTO drive2_file_chunks (file_id,n,h,len) VALUES (?,?,?,?)').bind(id, n, h, bytes.length).run();
     return J({ ok: true, n, h });
@@ -3633,13 +3713,15 @@ async function edriveApi(req, env, url, me) {
     const n = Math.floor(+(url.searchParams.get('n') || -1));
     const row = await env.DB.prepare('SELECT c.h,s.file_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.n=?').bind(id, n).first();
     if (!row) return J({ error: 'Chunk not found' }, 404);
-    const bytes = await edTgGet(env, row.file_id);
+    const bytes = await edStoreGet(env, row.h, row.file_id);
     if (edHex(await crypto.subtle.digest('SHA-256', bytes)) !== row.h) return J({ error: 'Chunk failed integrity check' }, 502);
     return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-chunk-hash': row.h } });
   }
   if (M === 'DELETE' && res === 'file') {
     const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
-    for (const r of rs) await edTgDel(env, r.message_id);
+    for (const r of rs) { await edTgDel(env, r.message_id); }
+    const hs = (await env.DB.prepare('SELECT h FROM drive2_file_chunks WHERE file_id=?').bind(id).all()).results;
+    for (const r of hs) await edB2Del(env, r.h);
     await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
@@ -3648,7 +3730,9 @@ async function edriveApi(req, env, url, me) {
   }
   if (M === 'POST' && res === 'abort') {
     const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
-    for (const r of rs) await edTgDel(env, r.message_id);
+    for (const r of rs) { await edTgDel(env, r.message_id); }
+    const hs = (await env.DB.prepare('SELECT h FROM drive2_file_chunks WHERE file_id=?').bind(id).all()).results;
+    for (const r of hs) await edB2Del(env, r.h);
     await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
@@ -3694,7 +3778,7 @@ async function edriveSharePublic(req, env, url) {
     const n = Math.floor(+(url.searchParams.get('n') || -1));
     const row = await env.DB.prepare('SELECT c.h,s.file_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.n=?').bind(f.id, n).first();
     if (!row) return J({ error: 'Chunk not found' }, 404);
-    const bytes = await edTgGet(env, row.file_id);
+    const bytes = await edStoreGet(env, row.h, row.file_id);
     if (edHex(await crypto.subtle.digest('SHA-256', bytes)) !== row.h) return J({ error: 'Chunk failed integrity check' }, 502);
     return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, max-age=3600', 'x-chunk-hash': row.h } });
   }
@@ -3747,7 +3831,7 @@ function renderUps(){var el=$('#ups');if(!ups.length){el.style.display='none';el
 function renderFiles(){var el=$('#flist');
  if(files===null){el.innerHTML='<h2>Engine files</h2><div class=emp><span class=skl style="width:180px;height:14px"></span></div>';return}
  var rows=files.map(function(f){return '<div class=frow><div class=fic><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M4 1.5h5.5L13 5v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M9.5 1.5V5H13"/></svg></div><div class=fn><b>'+E(f.name)+'</b><small>'+new Date(f.createdAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})+' · '+f.chunks+' chunk'+(f.chunks>1?'s':'')+' · encrypted</small></div><span class=fs>'+sz(f.size)+'</span><span class=fd></span><div class=acts><button class=ib data-sh="'+f.id+'" title="Copy secure link"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 9l2-2M5.5 7.5l-2 2a2.83 2.83 0 0 0 4 4l2-2M10.5 8.5l2-2a2.83 2.83 0 0 0-4-4l-2 2"/></svg></button><button class=ib data-pv="'+f.id+'" title="Preview"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg></button><button class=ib data-dl="'+f.id+'" title="Download"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11"/></svg></button><button class="ib del" data-rm="'+f.id+'" title="Delete"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M6.5 4V2.5h3V4M3.5 4l.7 9.5h7.6L12.5 4"/></svg></button></div></div>'}).join('');
- el.innerHTML='<h2>Engine files'+(stor?' · '+sz(stor.used)+' stored':'')+'</h2>'+(rows||'<div class=emp><b>Nothing here yet</b>Drop a file above to try the engine.</div>')}
+ el.innerHTML='<h2>Engine files'+(stor?' · '+sz(stor.used)+' stored':'')+(stor&&stor.health?' · <span style=color:'+(stor.health.ok?'#18794e':'#b91c1c')+'>'+(stor.health.ok?'backend healthy':'backend issue')+(stor.health.checked?' · checked '+new Date(stor.health.checked).toLocaleTimeString():'')+'</span>':'')+'</h2>'+(rows||'<div class=emp><b>Nothing here yet</b>Drop a file above to try the engine.</div>')}
 function load(){eapi('GET','/files').then(function(d){files=d.files||[];stor=d.storage;renderFiles()}).catch(function(e){files=[];stor=null;renderFiles();toast(e.message,1)})}
 function uploadFile(file){
  var key=crypto.getRandomValues(new Uint8Array(32));
@@ -3947,7 +4031,7 @@ function start(keyb){
 
 export default {
   async email(message, env) { await inbound(message, env); },
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url), p = url.pathname;
     await init(env);
     if (p === '/.well-known/caldav' || p === '/.well-known/carddav') return Response.redirect(url.origin + '/dav/', 301);
@@ -3990,7 +4074,7 @@ export default {
       if (!me) return J({error:'sign in'}, 401);
       if (req.method !== 'GET') { const o = req.headers.get('origin'); if (o && o !== url.origin) return J({error:'blocked'}, 403); }
       if (url.pathname.startsWith('/api/drive')) return driveApi2(req, env, url, me);
-      if (url.pathname.startsWith('/api/edrive')) return edriveApi(req, env, url, me);
+      if (url.pathname.startsWith('/api/edrive')) return edriveApi(req, env, url, me, ctx);
       if (url.pathname.startsWith('/api/booking')) return bookingApi(req, env, url, me);
       if (url.pathname.startsWith('/api/messages')) return messagesApi(req, env, url, me);
       if (url.pathname.startsWith('/api/folders')) return foldersApi(req, env, url, me);
@@ -4005,5 +4089,5 @@ export default {
     if (p === '/') return me ? app(me) : landing();
     return H('<p>Not found. <a href="/">Home</a></p>', 404);
   },
-  async scheduled(event, env, ctx) { ctx.waitUntil(reminderSweep(env)); ctx.waitUntil(mailSweep(env)); }
+  async scheduled(event, env, ctx) { ctx.waitUntil(reminderSweep(env)); ctx.waitUntil(mailSweep(env)); ctx.waitUntil(edHealthSweep(env)); }
 };
