@@ -3506,7 +3506,7 @@ load();
 // ===== Mynd Drive engine (slice 2): browser-encrypted (AES-256-GCM), 8 MB chunks, Telegram-backed =====
 // Chunks leave the browser already encrypted; backends only ever store ciphertext. Chunk refs live in
 // drive2_file_chunks + drive2_chunks (dedup by ciphertext hash); the manifest is derived at read time.
-const ED_CHUNK = 8 * 1024 * 1024, ED_CHAT = '-1005658468093', ED_MAXFILE = 4 * 1024 * 1024 * 1024;
+const ED_CHUNK = 8 * 1024 * 1024, ED_CHAT = '-1005658468093', ED_CHAT2 = '-1005853037599', ED_MAXFILE = 4 * 1024 * 1024 * 1024;
 async function edInit(env) {
   await env.DB.batch([
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_files (id TEXT PRIMARY KEY, sub TEXT, name TEXT, mime TEXT, size INTEGER, chunk INTEGER, nchunks INTEGER, status TEXT, key_b64 TEXT, created INTEGER, updated INTEGER)'),
@@ -3515,14 +3515,14 @@ async function edInit(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_shares (token TEXT PRIMARY KEY, file_id TEXT, sub TEXT, created INTEGER)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS drive2_health (id INTEGER PRIMARY KEY CHECK(id=1), checked INTEGER, ok INTEGER, detail TEXT)')
   ]);
-  for (const q of ['ALTER TABLE drive2_shares ADD COLUMN expires INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN maxdl INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN dls INTEGER DEFAULT 0', 'ALTER TABLE drive2_chunks ADD COLUMN b2 TEXT']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
+  for (const q of ['ALTER TABLE drive2_shares ADD COLUMN expires INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN maxdl INTEGER', 'ALTER TABLE drive2_shares ADD COLUMN dls INTEGER DEFAULT 0', 'ALTER TABLE drive2_chunks ADD COLUMN b2 TEXT', 'ALTER TABLE drive2_chunks ADD COLUMN tg2_file_id TEXT', 'ALTER TABLE drive2_chunks ADD COLUMN tg2_message_id INTEGER']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
 }
 const edHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-async function edTgPut(env, bytes, fname) {
+async function edTgPut(env, bytes, fname, chat) {
   for (let a = 0; a < 5; a++) {
     try {
       const fd = new FormData();
-      fd.append('chat_id', ED_CHAT);
+      fd.append('chat_id', chat || ED_CHAT);
       fd.append('document', new Blob([bytes]), fname);
       const r = await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/sendDocument', { method: 'POST', body: fd });
       const j = await r.json();
@@ -3540,8 +3540,8 @@ async function edTgGet(env, fileId) {
   if (!r.ok) throw new Error('backend download failed');
   return new Uint8Array(await r.arrayBuffer());
 }
-async function edTgDel(env, messageId) {
-  try { await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/deleteMessage?chat_id=' + ED_CHAT + '&message_id=' + messageId); } catch (e) {}
+async function edTgDel(env, messageId, chat) {
+  try { await fetch('https://api.telegram.org/bot' + env.TG_TOKEN + '/deleteMessage?chat_id=' + (chat || ED_CHAT) + '&message_id=' + messageId); } catch (e) {}
 }
 
 // --- Second replica: Backblaze B2 (native b2 api, free 10 GB, private bucket) ---
@@ -3581,15 +3581,18 @@ async function edB2Del(env, h) {
 }
 async function edStoreGet(env, h, fileId) {
   try { return await edTgGet(env, fileId); } catch (e) {}
-  if (env.B2_KEY_ID) {
-    const bytes = await edB2Get(env, h);
-    try {
-      const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
-      await env.DB.prepare('UPDATE drive2_chunks SET file_id=?,message_id=? WHERE h=?').bind(up.file_id, up.message_id, h).run();
-    } catch (e2) {}
-    return bytes;
+  let bytes = null;
+  if (env.B2_KEY_ID) { try { bytes = await edB2Get(env, h); } catch (e) {} }
+  if (!bytes) {
+    const r = await env.DB.prepare('SELECT tg2_file_id FROM drive2_chunks WHERE h=?').bind(h).first();
+    if (r && r.tg2_file_id) { try { bytes = await edTgGet(env, r.tg2_file_id); } catch (e) {} }
   }
-  throw new Error('storage backend unavailable');
+  if (!bytes) throw new Error('storage backend unavailable');
+  try {
+    const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
+    await env.DB.prepare('UPDATE drive2_chunks SET file_id=?,message_id=? WHERE h=?').bind(up.file_id, up.message_id, h).run();
+  } catch (e2) {}
+  return bytes;
 }
 
 // Backend health: fetch one stored chunk, verify its ciphertext hash, record the outcome.
@@ -3653,7 +3656,7 @@ async function edriveApi(req, env, url, me, ctx) {
   if (M === 'GET' && res === 'files') {
     const rs = (await env.DB.prepare("SELECT id,name,mime,size,chunk,nchunks,created FROM drive2_files WHERE sub=? AND status='ready' ORDER BY created DESC").bind(sub).all()).results;
     const used = (await env.DB.prepare("SELECT COALESCE(SUM(size),0) s FROM drive2_files WHERE sub=? AND status='ready'").bind(sub).first()).s || 0;
-    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: (env.B2_KEY_ID ? 2 : 1), encrypted: true, keyWrapping: 'mynd-id', health: (await env.DB.prepare('SELECT checked,ok FROM drive2_health WHERE id=1').first()) || null } });
+    return J({ files: rs.map(r => ({ id: r.id, name: r.name, contentType: r.mime, size: r.size, chunks: r.nchunks, createdAt: new Date(r.created).toISOString() })), storage: { used: Number(used), backend: 'telegram', replicas: (env.B2_KEY_ID ? 3 : 2), encrypted: true, keyWrapping: 'mynd-id', health: (await env.DB.prepare('SELECT checked,ok FROM drive2_health WHERE id=1').first()) || null } });
   }
   if (M === 'POST' && res === 'start') {
     const b = body;
@@ -3686,6 +3689,7 @@ async function edriveApi(req, env, url, me, ctx) {
       const up = await edTgPut(env, bytes, h.slice(0, 24) + '.bin');
       await env.DB.prepare('INSERT OR IGNORE INTO drive2_chunks (h,file_id,message_id,size,created) VALUES (?,?,?,?,?)').bind(h, up.file_id, up.message_id, bytes.length, Date.now()).run();
       if (ctx && ctx.waitUntil) ctx.waitUntil(edB2Put(env, h, bytes).then(function (ok) { return ok ? env.DB.prepare("UPDATE drive2_chunks SET b2='y' WHERE h=?").bind(h).run() : null; }).catch(function () {}));
+      if (ctx && ctx.waitUntil) ctx.waitUntil(edTgPut(env, bytes, h.slice(0, 24) + '.bin', ED_CHAT2).then(function (up2) { return env.DB.prepare('UPDATE drive2_chunks SET tg2_file_id=?,tg2_message_id=? WHERE h=?').bind(up2.file_id, up2.message_id, h).run(); }).catch(function () {}));
     }
     await env.DB.prepare('INSERT OR REPLACE INTO drive2_file_chunks (file_id,n,h,len) VALUES (?,?,?,?)').bind(id, n, h, bytes.length).run();
     return J({ ok: true, n, h });
@@ -3703,11 +3707,11 @@ async function edriveApi(req, env, url, me, ctx) {
   }
   if (M === 'GET' && res === 'file') {
     if (f.status !== 'ready') return J({ error: 'Upload not finished' }, 409);
-    const rs = (await env.DB.prepare('SELECT c.n,c.h,c.len,s.file_id,s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? ORDER BY c.n').bind(id).all()).results;
+    const rs = (await env.DB.prepare('SELECT c.n,c.h,c.len,s.file_id,s.message_id,s.tg2_file_id,s.tg2_message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? ORDER BY c.n').bind(id).all()).results;
     const key = await edUnwrap(env, sub, f.key_b64);
     if (!key) return J({ error: 'Your Mynd ID sign-in needs refreshing. Sign out and back in, then retry the download.' }, 409);
     return J({ id: f.id, name: f.name, contentType: f.mime, size: f.size, chunk: f.chunk, key,
-      chunks: rs.map(r => ({ n: r.n, h: r.h, len: r.len, r: { tg: { file_id: r.file_id, message_id: r.message_id } } })) });
+      chunks: rs.map(r => ({ n: r.n, h: r.h, len: r.len, r: { tg: { file_id: r.file_id, message_id: r.message_id }, tg2: r.tg2_file_id ? { file_id: r.tg2_file_id, message_id: r.tg2_message_id } : null } })) });
   }
   if (M === 'GET' && res === 'chunk') {
     const n = Math.floor(+(url.searchParams.get('n') || -1));
@@ -3718,22 +3722,18 @@ async function edriveApi(req, env, url, me, ctx) {
     return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-chunk-hash': row.h } });
   }
   if (M === 'DELETE' && res === 'file') {
-    const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
-    for (const r of rs) { await edTgDel(env, r.message_id); }
-    const hs = (await env.DB.prepare('SELECT h FROM drive2_file_chunks WHERE file_id=?').bind(id).all()).results;
-    for (const r of hs) await edB2Del(env, r.h);
-    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
+    const rs = (await env.DB.prepare('SELECT s.h,s.message_id,s.tg2_message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.h NOT IN (SELECT h FROM drive2_file_chunks WHERE file_id!=?)').bind(id, id).all()).results;
+    for (const r of rs) { await edTgDel(env, r.message_id); if (r.tg2_message_id) await edTgDel(env, r.tg2_message_id, ED_CHAT2); await edB2Del(env, r.h); }
+    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?) AND h NOT IN (SELECT h FROM drive2_file_chunks WHERE file_id!=?)').bind(id, id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
     return J({ ok: true });
   }
   if (M === 'POST' && res === 'abort') {
-    const rs = (await env.DB.prepare('SELECT s.message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=?').bind(id).all()).results;
-    for (const r of rs) { await edTgDel(env, r.message_id); }
-    const hs = (await env.DB.prepare('SELECT h FROM drive2_file_chunks WHERE file_id=?').bind(id).all()).results;
-    for (const r of hs) await edB2Del(env, r.h);
-    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?)').bind(id).run();
+    const rs = (await env.DB.prepare('SELECT s.h,s.message_id,s.tg2_message_id FROM drive2_file_chunks c JOIN drive2_chunks s ON s.h=c.h WHERE c.file_id=? AND c.h NOT IN (SELECT h FROM drive2_file_chunks WHERE file_id!=?)').bind(id, id).all()).results;
+    for (const r of rs) { await edTgDel(env, r.message_id); if (r.tg2_message_id) await edTgDel(env, r.tg2_message_id, ED_CHAT2); await edB2Del(env, r.h); }
+    await env.DB.prepare('DELETE FROM drive2_chunks WHERE h IN (SELECT h FROM drive2_file_chunks WHERE file_id=?) AND h NOT IN (SELECT h FROM drive2_file_chunks WHERE file_id!=?)').bind(id, id).run();
     await env.DB.prepare('DELETE FROM drive2_file_chunks WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_shares WHERE file_id=?').bind(id).run();
     await env.DB.prepare('DELETE FROM drive2_files WHERE id=?').bind(id).run();
