@@ -3777,13 +3777,16 @@ function driveSharePage() {
   const css = "*{box-sizing:border-box}body{margin:0;background:#f6f8fc;color:#171717;font:14px/1.45 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}button{font:inherit;cursor:pointer}\n"
     + ".top{display:flex;align-items:center;gap:10px;padding:12px 24px}.top a.brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:#171717}.mlogo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px}\n"
     + ".pg{display:flex;justify-content:center;padding:34px 20px}.in{width:min(680px,100%)}\n"
-    + ".hero{margin-bottom:18px}.hero h1{margin:0 0 6px;font-size:24px;font-weight:700}.hero p{margin:0;color:#525252;font-size:14px}\n"
-    + ".card{background:#fff;border:1px solid #e8eaf0;border-radius:16px;padding:22px;box-shadow:0 1px 3px rgba(23,23,23,.04)}\n"
+    + ".hero{background:linear-gradient(135deg,#172554,#1d4ed8 55%,#6d28d9);color:#fff;border-radius:22px;padding:26px 28px;position:relative;overflow:hidden;margin-bottom:18px}.hero:after{content:'';position:absolute;right:-70px;top:-70px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,rgba(255,255,255,.16),transparent 70%)}\n"
+    + ".hero h1{margin:0 0 6px;font-size:24px;font-weight:700;letter-spacing:-.02em}.hero p{margin:0;color:#dbeafe;font-size:13.5px;max-width:560px}\n"
+    + ".feats{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}.feat{background:rgb(255 255 255/.12);border-radius:10px;padding:6px 12px;font-size:12px;color:#e0e7ff}\n"
+    + ".card{background:#fff;border:1px solid #e5e7eb;border-radius:18px;padding:22px;box-shadow:0 1px 3px rgba(23,23,23,.04)}\n"
     + ".fc{display:flex;align-items:center;gap:12px;margin-bottom:16px}.fic{width:38px;height:38px;border-radius:10px;background:#eff6ff;color:#1d4ed8;display:flex;align-items:center;justify-content:center;flex:none}\n"
     + ".fn b{display:block;font-size:15px;word-break:break-all}.fn small{color:#737373;font-size:12px}\n"
-    + ".btn{display:inline-block;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 20px;font-weight:600;font-size:14px}.btn:hover{background:#1d4ed8}\n"
+    + ".btn{display:inline-block;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:10px 20px;font-weight:600;font-size:14px;transition:background .15s}.btn:hover{background:#1d4ed8}\n"
     + ".ubar{height:6px;background:#eceef3;border-radius:9999px;overflow:hidden;margin-top:16px}.ubar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#7c3aed);transition:width .2s;border-radius:9999px}\n"
-    + ".emp{color:#a3a3a3;text-align:center;padding:14px 0}.errx{color:#b91c1c;padding:8px 0;font-size:13.5px}.ok{color:#18794e;font-size:13px;margin:12px 0 0}\n";
+    + ".emp{color:#a3a3a3;text-align:center;padding:14px 0}.errx{color:#b91c1c;padding:8px 0;font-size:13.5px}.ok{color:#18794e;font-size:13px;margin:12px 0 0}\n"
+    + ".foot{text-align:center;color:#a3a3a3;font-size:12px;margin-top:22px}.foot a{color:#2563eb;text-decoration:none}\n";
   const js = String.raw`var $=function(s){return document.querySelector(s)};
 var E=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
 var sz=function(n){n=+n||0;return n<1024?n+' B':n<1048576?(n<10240?Math.round(n/102.4)/10:Math.round(n/1024))+' KB':n<1073741824?(n/1048576).toFixed(1)+' MB':(n/1073741824).toFixed(2)+' GB'};
@@ -3818,8 +3821,10 @@ function start(keyb){
  next()}`;
   return H('<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Secure file · Mynd Drive</title><link rel=icon href="data:,"><style>' + css + '</style></head><body>'
     + '<div class=top><a class=brand href="/"><span class=mlogo>M</span><b>Mynd Drive</b></a></div>'
-    + '<div class=pg><div class=in><div class=hero><h1>Secure file</h1><p>This file was shared end-to-end encrypted. The key sits in the part of your link after #, which browsers never send to any server.</p></div>'
+    + '<div class=pg><div class=in><div class=hero><h1>Secure file</h1><p>This file was shared end-to-end encrypted. The key sits in the part of your link after #, which browsers never send to any server.</p>'
+    + '<div class=feats><span class=feat>AES-256-GCM</span><span class=feat>Key stays in your link</span><span class=feat>No account needed</span></div></div>'
     + '<div class=card id=st><div class=emp>Checking the link&#x2026;</div></div>'
+    + '<div class=foot>Shared via <a href="/">Mynd Drive</a> Engine</div>'
     + '</div></div><script>' + js + '</scr' + 'ipt></body></html>');
 }
 
